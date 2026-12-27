@@ -15,7 +15,7 @@ jobs:
           distribution: temurin
           java-version: '17'
       - name: Install Android SDK
-        run: sdkmanager "platforms;android-36" "build-tools;36.0.0" "cmake;3.31.6"
+        run: $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "platforms;android-36" "build-tools;36.0.0" "cmake;3.31.6"
       - name: Build Maleoon 920A Mali APK
         working-directory: android/app
         run: ./gradlew assembleRelease -PnxFlavor=matepad -PnxMinSdk=31 -PnxLsfg=false -PnxZerofg=false
