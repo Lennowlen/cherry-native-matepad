@@ -22,6 +22,8 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y zsh
       - name: Build native on-device packer
         run: zsh android/ondevice/build.sh "$GITHUB_WORKSPACE/pack-work"
+      - name: Inspect native packer stage
+        run: find pack-work/stage -maxdepth 4 -type f -printf "%p %s bytes\n" | sort
       - name: Build Maleoon 920A Mali APK
         working-directory: android/app
         run: |
