@@ -1,0 +1,26 @@
+name: Build MatePad 12 X APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [matepad-maleoon-920a]
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+      - name: Install Android SDK
+        run: sdkmanager "platforms;android-36" "build-tools;36.0.0" "cmake;3.31.6"
+      - name: Build Maleoon 920A Mali APK
+        working-directory: android/app
+        run: ./gradlew assembleRelease -PnxFlavor=matepad -PnxMinSdk=31 -PnxLsfg=false -PnxZerofg=false
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cherry-native-matepad-maleoon-920a
+          path: android/app/build/outputs/apk/**/*.apk

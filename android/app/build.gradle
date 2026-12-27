@@ -40,7 +40,9 @@ if (nxLive && !(signStore && signAlias && signPass && new File(signStore).isFile
 // vendors' performance modes (Xiaomi HyperOS and others) recognise; it is a separate app with its own data
 // | legacy (old and weak phones: Android 10+, Vulkan 1.1/1.2 in the Switch 1 replay under NX_VK_LEGACY, no Switch 2 host, no LSFG). Standard stays Android 13+ / Vulkan 1.3.
 def nxFlavor = providers.gradleProperty('nxFlavor').getOrElse('standard')
-if (!(nxFlavor in ['standard', 'mali', 'legacy'])) throw new GradleException("nxFlavor must be standard, mali or legacy, not $nxFlavor")
+if (!(nxFlavor in ['standard', 'mali', 'legacy', 'matepad'])) throw new GradleException("nxFlavor must be standard, mali, legacy or matepad, not $nxFlavor")
+// MatePad 12 X Maleoon 920A uses the Mali replay path with the native Huawei Vulkan driver.
+if (nxFlavor == 'matepad') nxFlavor = 'mali'
 def nxEdition = 'Cherry Native ' + nxFlavor.capitalize()   // the name the player sees: Cherry Native Standard | Mali | Legacy
 def nxOldAndroid = nxFlavor in ['mali', 'legacy']   // Android 10 (API 29) and up
 def nxS2 = nxFlavor != 'legacy'   // Legacy carries no Switch 2 host: those phones cannot hold a Switch 2 game in memory
