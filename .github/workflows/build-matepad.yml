@@ -20,8 +20,18 @@ jobs:
         run: python3 -m pip install fonttools
       - name: Install zsh
         run: sudo apt-get update && sudo apt-get install -y zsh
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.x'
       - name: Build native on-device packer
-        run: zsh android/ondevice/build.sh "$GITHUB_WORKSPACE/pack-work"
+        run: |
+          zsh android/ondevice/build.sh "$GITHUB_WORKSPACE/pack-work"
+          zsh s1/dm/gfx/tools/dmsh_xlate_android/build.sh "$GITHUB_WORKSPACE/pack-work/xlate-s1" lib
+          cp "$GITHUB_WORKSPACE/pack-work/xlate-s1/lib/libdmsh_xlate.so" "$GITHUB_WORKSPACE/pack-work/stage/lib/libdmsh_xlate_s1.so"
+          sh s1/dm/gfx/tools/vk_android_spv_native/build.sh "$GITHUB_WORKSPACE/pack-work/stage/lib/libdmsh_spvn.so" "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/clang" --target=aarch64-linux-android33
+          sh s1/dm/tools/rwspin_native/build.sh "$GITHUB_WORKSPACE/pack-work/stage/lib/libdmsh_rwspin.so" "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/clang" --target=aarch64-linux-android33
+          sh s1/dm/third_party/ooz/build.sh "$GITHUB_WORKSPACE/pack-work/stage/lib/libunoodle.so" "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/clang++" --target=aarch64-linux-android33
+          sh s1/dm/peanuts/pack_worker/build.sh "$GITHUB_WORKSPACE/pack-work/stage" "$GITHUB_WORKSPACE/pack-work/py/prefix/include/python3.14"
       - name: Inspect native packer stage
         run: find pack-work/stage -maxdepth 4 -type f -printf "%p %s bytes\n" | sort
       - name: Build Maleoon 920A Mali APK
