@@ -1315,6 +1315,7 @@ static int smod_open(spvmod_t *m, const uint32_t *w, size_t n) {
         // a type: its operands after the result; a variable or constant: its type, then the operands after the result (storage class; value)
         uint32_t r = 0, a[3] = {0};
         if (op == OpTypeFloat || op == OpTypeInt || op == OpTypeVector || op == OpTypePointer || op == OpTypeArrayL || op == OpTypeStruct) {
+            if (len < 2) return 0;
             r = w[i + 1]; for (int k = 0; k < 3; k++) a[k] = 2u + k < len ? w[i + 2 + k] : 0; }
         else if ((op == OpVariable || op == OpConstant) && len >= 4) { r = w[i + 2]; a[0] = w[i + 1]; a[1] = w[i + 3]; a[2] = len > 4 ? w[i + 4] : 0; }
         if (r && r < m->bound) { m->op[r] = op; m->a1[r] = a[0]; m->a2[r] = a[1]; m->a3[r] = a[2]; }
@@ -1323,6 +1324,89 @@ static int smod_open(spvmod_t *m, const uint32_t *w, size_t n) {
     return 1;
 }
 static void smod_close(spvmod_t *m) { free(m->op); free(m->a1); free(m->a2); free(m->a3); }
+// The translator gives gl_PerVertex eight clip distances and a spare cull distance, even without the CullDistance capability. Vulkan counts both declarations
+// against maxCombinedClipAndCullDistances (00710). Keep every clip distance. Only shorten a block whose variable is used exclusively through the first three
+// members, possibly indexed by vertex first. A whole-block copy, an unfamiliar layout or any use of the last member leaves the module alone.
+size_t vka_spv_trim_cull(uint32_t *w, size_t nw) {
+    enum { OpCapability = 17, CapCullDistance = 33, BIClipDistance = 3, BICullDistance = 4 };
+    struct { uint32_t type, var, array_type; int cull; } b[2] = {0};   // input, output
+    int n = 0;
+    spvmod_t m;
+    if (!smod_open(&m, w, nw)) goto done;
+    size_t body = nw;
+    for (size_t i = 5; i < nw;) {
+        const uint32_t *p = w + i; uint32_t op = *p & 0xffff, len = *p >> 16;
+        if (op == OpFunction) { body = i; break; }
+        if (op == OpCapability && len == 2 && p[1] == CapCullDistance) goto done;
+        if (op == OpGroupMemberDecorate) goto done;
+        if (op == OpMemberDecorate && len == 5 && p[2] == 2 && p[3] == DecBuiltIn && p[4] == BIClipDistance) {
+            if (n == 2 || !p[1] || p[1] >= m.bound) goto done;
+            b[n++].type = p[1];
+        }
+        for (int j = 0; j < n; j++) {
+            if (op == OpMemberDecorate && len >= 4 && p[1] == b[j].type && p[2] == 3) {
+                if (len != 5 || p[3] != DecBuiltIn || p[4] != BICullDistance) goto done;
+                b[j].cull = 1;
+            }
+            if (op == OpTypeStruct && p[1] == b[j].type) {
+                if (len != 6 || !b[j].cull) goto done;
+                for (int k = 4; k <= 5; k++) {
+                    if (p[k] >= m.bound || m.op[p[k]] != OpTypeArrayL || m.a1[p[k]] != p[3]) goto done;
+                    uint32_t id = m.a2[p[k]];
+                    if (id >= m.bound || m.op[id] != OpConstant || m.a2[id] != (k == 4 ? 8u : 1u)) goto done;
+                }
+            }
+            if (op == OpVariable && len >= 4 && p[1] < m.bound && m.op[p[1]] == OpTypePointer) {
+                uint32_t t = m.a2[p[1]]; int array = t < m.bound && m.op[t] == OpTypeArrayL;
+                if ((array ? m.a1[t] : t) == b[j].type) {
+                    if (b[j].var || len != 4 || (p[3] != SCInput && p[3] != SCOutput)) goto done;
+                    b[j].var = p[2]; b[j].array_type = array ? t : 0;
+                }
+            }
+        }
+        i += len;
+    }
+    if (!n || body == nw) goto done;
+    for (int j = 0; j < n; j++) {
+        if (!b[j].var || m.op[b[j].type] != OpTypeStruct) goto done;
+        for (size_t i = 5; i < nw;) {
+            const uint32_t *p = w + i; uint32_t op = *p & 0xffff, len = *p >> 16;
+            for (uint32_t k = 1; k < len; k++) {
+                if (i >= body && p[k] == b[j].var && !spv_op_literal(op, k, p, 1)) {
+                    unsigned at = 4 + (b[j].array_type != 0);
+                    if (k != 3 || (op != OpAccessChain && op != OpInBoundsAccessChain) || len <= at) goto done;
+                    uint32_t id = p[at];
+                    if (id >= m.bound || m.op[id] != OpConstant || m.a2[id] >= 3) goto done;
+                }
+                // Refuse aggregates shared with other types or values, for example an OpConstantComposite.
+                if (p[k] != b[j].type && (!b[j].array_type || p[k] != b[j].array_type)) continue;
+                if ((op == OpTypePointer && k == 3) || (op == OpTypeArrayL && p[1] == b[j].array_type && k == 2)) continue;
+                uint32_t ids[64]; size_t count, result, result_type;
+                if (len > sizeof ids / sizeof ids[0]) goto done;
+                vka_spv_ids(p, len, ids, &count, &result, &result_type);
+                for (size_t h = 0; h < count; h++) {
+                    if (ids[h] != k) continue;
+                    if ((op != OpName && op != OpMemberName && !is_annot(op)) || k != 1) goto done;
+                }
+            }
+            i += len;
+        }
+    }
+    size_t out = 5;
+    for (size_t i = 5; i < body;) {
+        uint32_t op = w[i] & 0xffff, len = w[i] >> 16, keep = len;
+        if (len >= 2 && (w[i + 1] == b[0].type || (n == 2 && w[i + 1] == b[1].type))) {
+            if (op == OpTypeStruct) { keep--; w[i] -= 1u << 16; }
+            if ((op == OpMemberName || op == OpMemberDecorate || op == OpMemberDecorateString) && len >= 3 && w[i + 2] == 3) keep = 0;
+        }
+        if (out != i && keep) memmove(w + out, w + i, 4 * keep);
+        out += keep; i += len;
+    }
+    memmove(w + out, w + body, 4 * (nw - body)); nw -= body - out;
+done:
+    smod_close(&m);
+    return nw;
+}
 // A type's signature: kind (1 float, 2 int, 3 uint, all 32-bit) << 4 | components; 0 = not a 32-bit scalar or vector
 static uint32_t smod_sig(const spvmod_t *m, uint32_t t) {
     if (t >= m->bound) return 0;
@@ -2143,6 +2227,59 @@ none:
 }
 #undef TP_OP
 // PEANUTS end
+
+// Some older Adreno drivers interpolate inputs incorrectly in a depth-only pass.
+// Mirror each direct FragDepth store to a private R8 attachment. Keep the original
+// value, control flow and depth store. Only accept one fragment entry and no other output.
+uint32_t *vka_spv_depth_color(const uint32_t *w, size_t nw, size_t *out_count) {
+    if (nw < 5 || w[0] != 0x07230203 || !w[3] || w[3] >= 0x3fffff) return NULL;
+    uint32_t depth = 0, ptr = 0, color = w[3];
+    size_t entry = 0, decor = 0, var = 0, stores = 0;
+    for (size_t i = 5; i < nw;) {
+        uint32_t op = w[i] & 0xffff, len = w[i] >> 16;
+        if (!len || len > nw - i) return NULL;
+        if (op == OpEntryPoint) {
+            if (entry || len < 5 || len == 0xffff || w[i+1] != 4 /* Fragment */) return NULL;
+            entry = i;
+        }
+        if (op == OpDecorate && len == 4 && w[i+2] == DecBuiltIn && w[i+3] == 22 /* FragDepth */) {
+            decor = i;
+            depth = w[i+1];
+        }
+        if (op == OpVariable && len >= 4 && w[i+3] == SCOutput) {
+            if (!depth || var || w[i+2] != depth) return NULL;
+            var = i;
+            ptr = w[i+1];
+        }
+        if (op == OpStore && len >= 3 && w[i+1] == depth) stores++;
+        i += len;
+    }
+    if (!entry || !ptr || !stores || nw > SIZE_MAX / 4 / 3) return NULL;
+    uint32_t *out = malloc((nw + 9 + 3 * stores) * sizeof *out);
+    if (!out) return NULL;
+    memcpy(out, w, 5 * sizeof *w);
+    out[3]++;
+    size_t pos = 5;
+    for (size_t i = 5; i < nw;) {
+        uint32_t op = w[i] & 0xffff, len = w[i] >> 16;
+        if (i == decor) {
+            out[pos++] = (4u << 16) | OpDecorate; out[pos++] = color; out[pos++] = DecLocation; out[pos++] = 0;
+        }
+        if (i == var) {
+            out[pos++] = (4u << 16) | OpVariable; out[pos++] = ptr; out[pos++] = color; out[pos++] = SCOutput;
+        }
+        if (op == OpStore && len >= 3 && w[i+1] == depth) {
+            out[pos++] = (3u << 16) | OpStore; out[pos++] = color; out[pos++] = w[i+2];
+        }
+        memcpy(out + pos, w + i, len * sizeof *w);
+        if (i == entry) out[pos] += 1u << 16;
+        pos += len;
+        if (i == entry) out[pos++] = color;
+        i += len;
+    }
+    *out_count = pos;
+    return out;
+}
 
 // PEANUTS(upstream-candidate): a later EQUAL pass may compare this depth with a value calculated by a different shader.
 // Preserve the guest's separate arithmetic instructions as well as its explicit fused multiply-add. Follow the

@@ -28,6 +28,9 @@ public final class NxApp extends Application {
         UpdateCheck.android12 = BuildConfig.NX_MIN_SDK < 33 && "standard".equals(BuildConfig.NX_FLAVOR);   // Mali and Legacy are Android 10 builds by flavor, not the android12 asset
         if (!"standard".equals(BuildConfig.NX_FLAVOR)) UpdateCheck.flavor.add(BuildConfig.NX_FLAVOR);   // Cherry flavors: updates stay in this flavor
         if (!BuildConfig.NX_SPOOF.isEmpty()) UpdateCheck.flavor.add(BuildConfig.NX_SPOOF);
+        // 353 (issues 40, 43): the bn_* colour lists name ?attr/pn* (res/color*/bn_*.xml), which the manifest's Theme.DeviceDefault lacks. A colour read through the
+        // Application context (a Toast, a service, a window made before an Activity's theme) failed to inflate (Android 10, dark mode). Theme.Banana defines them all.
+        setTheme(R.style.Theme_Banana);
         applyTheme(this);
         if (getPackageName().equals(Application.getProcessName())) BundledDrivers.installInBackground(this);   // the GPU drivers the APK carries (Turnip autotuner): installed once, selectable
     }

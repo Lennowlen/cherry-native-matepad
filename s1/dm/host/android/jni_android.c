@@ -25,6 +25,12 @@ static jint j_device_added(JNIEnv *env, jclass c, jint dev, jstring name, jboole
     int p = nxhost_input_device_added(dev, u, labelled); if (u) (*env)->ReleaseStringUTFChars(env, name, u); return p;
 }
 static void j_device_removed(JNIEnv *env, jclass c, jint dev) { (void)env; (void)c; nxhost_input_device_removed(dev); }
+static void j_device_setup(JNIEnv *env, jclass c, jint dev, jstring map, jfloat dzl, jfloat dzr, jfloat rl, jfloat rr, jint inv) {
+    (void)c; const char *m = map ? (*env)->GetStringUTFChars(env, map, NULL) : NULL;
+    nxhost_input_device_setup(dev, m, dzl, dzr, rl, rr, inv);
+    if (m) (*env)->ReleaseStringUTFChars(env, map, m);
+}
+static void j_touch_invert(JNIEnv *env, jclass c, jint bits) { (void)env; (void)c; nxhost_touch_invert(bits); }
 static jint j_device_player(JNIEnv *env, jclass c, jint dev) { (void)env; (void)c; return nxhost_input_device_player(dev); }
 static jint j_device_first(JNIEnv *env, jclass c, jint dev, jstring name) {
     (void)c; const char *u = name ? (*env)->GetStringUTFChars(env, name, NULL) : NULL;
@@ -106,6 +112,8 @@ static const JNINativeMethod k_methods[] = {
     {"deviceAdded", "(ILjava/lang/String;Z)I", (void *)j_device_added},
     {"deviceRemoved", "(I)V", (void *)j_device_removed},
     {"devicePlayer", "(I)I", (void *)j_device_player},
+    {"deviceSetup", "(ILjava/lang/String;FFFFI)V", (void *)j_device_setup},
+    {"touchInvert", "(I)V", (void *)j_touch_invert},
     {"deviceFirst", "(ILjava/lang/String;)I", (void *)j_device_first},
     {"key", "(IIZ)Z", (void *)j_key},
     {"axes", "(I[I[F)Z", (void *)j_axes},

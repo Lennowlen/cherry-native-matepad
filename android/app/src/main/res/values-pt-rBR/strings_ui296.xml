@@ -358,7 +358,7 @@
     <string name="ui296_h_668555fb" formatted="false">Apaga o dump original de um jogo que já tem build. O jogo continua rodando pelo build. Guarde o original enquanto puder vir uma atualização: ela precisa dele.</string>
     <string name="ui296_h_45718ed1" formatted="false">Dock desenha como numa TV, até 1080p. Portátil desenha como na tela do próprio Switch, até 720p, o que é mais leve. Sem definir, cada jogo usa o próprio modo.</string>
     <string name="ui296_h_2121eda4" formatted="false">Desenha uma imagem de teste por alguns segundos, sem jogo, e diz se a GPU e o driver dela passaram.</string>
-    <string name="ui296_h_a4717a90" formatted="false">Desenha quadros entre os do jogo, para um movimento mais suave com um pouco mais de atraso nos comandos. Precisa do Lossless.dll.</string>
+    <string name="ui296_h_a4717a90" formatted="false">Desenha quadros entre os do jogo, para um movimento mais suave com um pouco mais de atraso nos comandos. O ZeroFG já vem no app; o LSFG precisa do seu Lossless.dll.</string>
     <string name="ui296_h_c8655c64" formatted="false">Desenha a imagem do jogo num múltiplo do tamanho que o jogo pede. Acima de 1x fica mais nítido e exige mais da GPU; abaixo de 1x fica mais leve. Vale na próxima abertura.</string>
     <string name="ui296_h_340330e0" formatted="false">Desenha a imagem como um CRT mostra: scanlines e, nos visuais de CRT, uma máscara de grade de abertura e uma vinheta, também curvas. Um jogo pode ter o seu, e o menu rápido muda ao vivo.</string>
     <string name="ui296_h_f69ce77c" formatted="false">Desenha o mesmo visual de filtro CRT também na tela do companion na tela de baixo, ao vivo. Android 13 ou mais novo; não vale para o companion ao lado do jogo.</string>

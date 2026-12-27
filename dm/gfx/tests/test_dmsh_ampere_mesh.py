@@ -133,6 +133,16 @@ class Mesh(unittest.TestCase):
                                      stage='ms', local=[32, 1, 1], mesh=[64, 32, 64, 0, 1, 2, 3])
         self.assertEqual(len(ops.get(OP_BITFIELD_U_EXTRACT, [])), 1)
 
+    def test_mesh_planes_read_back(self):   # mode 0xf800 on a load: from the workgroup copy of the planes, as a mesh program cannot read its outputs
+        OP_FUNCTION, OP_LOAD, SC_OUTPUT = 54, 61, 3
+        code = program(stage(STAGE_LOAD, TASK_READ, rd=1), stage(STAGE_STORE, PLANES, rb=1), stage(STAGE_LOAD, PLANES, rd=2, ra=1), stage(STAGE_STORE, PLANES, rb=2, imm=0x80), stage(STAGE_STORE, COUNTS, rb=1, imm=3))
+        (_, ops), _ = self.translate(code, stage='ms', local=[32, 1, 1], mesh=[64, 32, 64, 0, 1, 2, 3])
+        (_, plain), _ = self.translate(program(stage(STAGE_LOAD, TASK_READ, rd=1), stage(STAGE_STORE, PLANES, rb=1), stage(STAGE_STORE, PLANES, rb=1, imm=0x80), stage(STAGE_STORE, COUNTS, rb=1, imm=3)),
+                                       stage='ms', local=[32, 1, 1], mesh=[64, 32, 64, 0, 1, 2, 3])
+        self.assertEqual(len(ops[OP_FUNCTION]), len(plain[OP_FUNCTION]) + 1)   # the plane load
+        outputs = {v[1] for v in ops[OP_VARIABLE] if v[2] == SC_OUTPUT}
+        self.assertFalse([l for l in ops[OP_LOAD] if l[2] in outputs])
+
     def test_mesh_primitive_id(self):
         BUILTIN_PRIMITIVE_ID = 7
         code = program(stage(STAGE_LOAD, HEADER, rd=1), stage(STAGE_STORE, PLANES, rb=1), stage(STAGE_STORE, PLANES, rb=1, imm=2 * 4 * 0x80), stage(STAGE_STORE, COUNTS, rb=1, imm=3))

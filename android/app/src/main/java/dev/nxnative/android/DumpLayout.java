@@ -402,6 +402,13 @@ public final class DumpLayout {   // PEANUTS: the library previews the same snap
                 f.buildIds.putAll(ids);
             }
         }
+        long newest = have.get(have.size() - 1);
+        if (f.version < 0 && newest > 0 && mainBuild(dump, newest) == null) {   // issue 30: told as another build, with the base's build ID, though the update's code was never read
+            String why = "its main has no build ID";
+            try { BuildCheck.mod(dump, String.valueOf(newest), "main").head(0x60); } catch (IOException | RuntimeException e) { why = String.valueOf(e.getMessage()); }
+            f.detail = "The dump holds " + describe(dump) + ". The code of update " + newest + " cannot be read: " + why + ".\n" + prof.supported();
+            return "The app cannot read the code of " + Profile.versionName(newest) + " in " + fn + ". The file may be incomplete: dump the game and its update again.";
+        }
         if (f.version < 0) {
             f.otherBuild = true;
             f.detail = "The dump holds " + describe(dump) + ".\n" + prof.supported();

@@ -934,7 +934,7 @@ $(B)/t_android_ubdefer: t_android_ubdefer.c $(VKA)/vka_ub_defer.h | $(B)
 COOP_DIR ?= ../../peanuts/coop
 COOP_TEST_SRC = $(addprefix $(COOP_DIR)/coop_,ldn.c vnet.c mpnet.c plat.c auth.c disc.c)
 COOP_TEST_LIBS = $(if $(filter Darwin,$(shell uname -s)),-ldns_sd,)
-$(B)/t_net_eventfd: t_net_eventfd.c ../hle_net.c ../hle_coop.h ../hle.h ../dm.h $(GAME_H) | $(B)
+$(B)/t_net_eventfd: t_net_eventfd.c ../hle_net.c ../hle_offline.c ../hle_online.h ../hle_coop.h ../hle.h ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_net_eventfd.c
 $(B)/t_net_coop: t_net_coop.c ../hle_net.c ../hle_offline.c ../hle_coop.c ../hle_coop.h ../hle.h ../dm.h $(GAME_H) $(COOP_TEST_SRC) | $(B)
 	$(CLANG) -O1 -g -Wall -Wno-unused-function -DNX_COOP_VENDOR=1 -I.. $(GINC) -I$(COOP_DIR) -o $@ t_net_coop.c $(COOP_TEST_SRC) $(COOP_TEST_LIBS)
@@ -1148,3 +1148,18 @@ peanuts-host: pause-native-wait
 $(B)/t_pause_native_wait: t_pause_native_wait.c ../hle_thread.c ../hle_oe.c ../hle.h ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-format -Wno-unused-function -Wno-unused-variable $(PN_ASIF) -DDM_TEST_THREAD_ENTER -I.. $(GINC) -o $@ t_pause_native_wait.c -lpthread -lm
 # PEANUTS end
+
+.PHONY: run-t_android_color_alias
+run: run-t_android_color_alias
+run-t_android_color_alias: $(B)/t_android_color_alias
+	TMPDIR="$(abspath $(B))" $(B)/t_android_color_alias
+$(B)/t_android_color_alias: t_android_color_alias.c $(VKA)/vka_color_alias.h | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_android_color_alias.c
+
+# The frame generation backend choice (vka_fg_backend.h)
+run: $(B)/t_android_fgbackend
+$(B)/t_android_fgbackend: t_android_fgbackend.c ../../gfx/vk_android/vka_fg_backend.h | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_android_fgbackend.c
+.PHONY: android-fgbackend
+android-fgbackend: $(B)/t_android_fgbackend
+	$(B)/t_android_fgbackend

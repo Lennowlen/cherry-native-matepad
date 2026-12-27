@@ -111,3 +111,11 @@ int sf_session_slot(uint32_t h);                                        // hle_s
 int hle_signal_event_handle(uint32_t write_end);                        // hle_thread.c: signal a kernel event by its write end (any thread); 0 when the handle is gone
 // PEANUTS end
 uint32_t hle_new_event(uint32_t *write_end);   // hle_thread.c: a new kernel event's read end (a service's handle copied to its client); its write end in *write_end, none when NULL (never signaled)
+#include <stdatomic.h>
+// DM_NET_TRACE=1: logs each nifm / nsd / network clock / socket call the game makes with its result (first 400), to see what a game's online check asks. Read once per translation unit
+static inline int dm_net_trace(void) {
+    static int v = -1;
+    if (v < 0) { const char *e = getenv("DM_NET_TRACE"); v = e && *e && strcmp(e, "0") != 0; }
+    return v;
+}
+#define NET_TRACE(...) do { static _Atomic int n_; if (dm_net_trace() && atomic_fetch_add(&n_, 1) < 400) LOG("[net] " __VA_ARGS__); } while (0)

@@ -61,7 +61,8 @@ typedef struct { VkImage img; VkDeviceMemory mem; VkImageView view, lv[16]; uint
 typedef struct {
     f3_tex acc[2], luma[2], luma_hist[2], up[2];
     f3_tex farthest, shading, locks, spd, farthest_mip1, dmv, ddepth, prev_depth, dreact, info, spd_atomic, lut, def_react, out;
-    uint32_t rw, rh, uw, uh; VkFormat out_fmt;
+    uint32_t rw, rh, uw, uh; VkFormat out_fmt;   // rw x rh: the render-size images' own size (the largest render size)
+    f3_tex in[3]; VkFormat in_fmt[3];            // a dynamic resolution's inputs (colour, depth, motion) in images of that size; none for a fixed one
 } f3_res;
 
 static struct {
@@ -70,10 +71,13 @@ static struct {
     VkDescriptorSetLayout dsl[P_N]; VkPipelineLayout lay[P_N]; VkPipeline pipe[P_N];
     VkBuffer ubo; VkDeviceMemory ubo_mem; uint8_t *ubo_map; uint32_t ring;
     f3_res *res;
-    int first, parity;
-    int32_t prev_rs[2], prev_us[2]; float prev_jitter[2], phase_count, frame_index;
+    int first, parity, dyn, no_dyn; uint32_t sizes, resets, evals, last_rw, last_rh;   // dyn: the render size changes from frame to frame
+    int32_t prev_rs[2], prev_us[2]; float prev_jitter[2], phase_count, frame_index, pre, prev_pre; uint32_t pre_moves;   // pre: the evaluation's pre-exposure
     struct timespec last;
 } F;
+
+// The next evaluation's pre-exposure (vka_exec.c dlss_eval): what the game multiplied its colour by
+void vka_fsr3_pre_exposure(float e) { F.pre = e; }
 
 static void tex_free(f3_tex *t) {
     for (uint32_t i = 0; i < t->levels && t->levels > 1; i++) if (t->lv[i]) vk.vkDestroyImageView(V.dev, t->lv[i], NULL);
@@ -86,6 +90,7 @@ static void res_free(void *p) {
     f3_res *r = p;
     f3_tex *all = (f3_tex *)r; size_t n = offsetof(f3_res, rw) / sizeof(f3_tex);
     for (size_t i = 0; i < n; i++) tex_free(&all[i]);
+    for (int i = 0; i < 3; i++) tex_free(&r->in[i]);
     free(r);
 }
 static VkImageView mkview(VkImage img, VkFormat fmt, uint32_t base, uint32_t n) {
@@ -205,14 +210,14 @@ static f3_res *res_make(uint32_t rw, uint32_t rh, uint32_t uw, uint32_t uh, VkFo
     if (!r) return NULL;
     int ok = 1;
     for (int i = 0; i < 2 && ok; i++)
-        ok = tex_make(&r->acc[i], VK_FORMAT_R8_UNORM, rw, rh, 1, 0) && tex_make(&r->luma[i], VK_FORMAT_R16_SFLOAT, rw, rh, 1, 0) &&
+        ok = tex_make(&r->acc[i], VK_FORMAT_R8_UNORM, rw, rh, 1, 0) && tex_make(&r->luma[i], VK_FORMAT_R16_SFLOAT, rw, rh, 1, VK_IMAGE_USAGE_TRANSFER_SRC_BIT) &&
              tex_make(&r->luma_hist[i], VK_FORMAT_R8G8B8A8_UNORM, rw, rh, 1, 0) && tex_make(&r->up[i], VK_FORMAT_R16G16B16A16_SFLOAT, uw, uh, 1, 0);
     uint32_t hw = rw / 2, hh = rh / 2, m = hw > hh ? hw : hh, levels = 1;
     while ((1u << levels) <= m) levels++;   // floor(log2(max)) + 1
     if (levels < F3_SPD_STORED_MIPS) levels = F3_SPD_STORED_MIPS;
     ok = ok && tex_make(&r->farthest, VK_FORMAT_R16_SFLOAT, rw, rh, 1, 0) && tex_make(&r->shading, VK_FORMAT_R8_UNORM, hw, hh, 1, 0) &&
          tex_make(&r->locks, VK_FORMAT_R8_UNORM, uw, uh, 1, 0) && tex_make(&r->spd, VK_FORMAT_R16G16_SFLOAT, hw, hh, levels, 0) &&
-         tex_make(&r->farthest_mip1, VK_FORMAT_R16_SFLOAT, hw, hh, 1, 0) && tex_make(&r->dmv, VK_FORMAT_R16G16_SFLOAT, rw, rh, 1, 0) &&
+         tex_make(&r->farthest_mip1, VK_FORMAT_R16_SFLOAT, hw, hh, 1, 0) && tex_make(&r->dmv, VK_FORMAT_R16G16_SFLOAT, rw, rh, 1, VK_IMAGE_USAGE_TRANSFER_SRC_BIT) &&
          tex_make(&r->ddepth, VK_FORMAT_R32_SFLOAT, rw, rh, 1, 0) && tex_make(&r->prev_depth, VK_FORMAT_R32_UINT, rw, rh, 1, 0) &&
          tex_make(&r->dreact, VK_FORMAT_R8G8B8A8_UNORM, rw, rh, 1, 0) && tex_make(&r->info, VK_FORMAT_R32G32B32A32_SFLOAT, 1, 1, 1, 0) &&
          tex_make(&r->spd_atomic, VK_FORMAT_R32_UINT, 1, 1, 1, 0) && tex_make(&r->lut, VK_FORMAT_R16_SNORM, 128, 1, 1, 0) &&
@@ -224,6 +229,22 @@ static f3_res *res_make(uint32_t rw, uint32_t rh, uint32_t uw, uint32_t uh, VkFo
     return r;
 }
 
+// A dynamic resolution: the game gives inputs of another size every few frames (The Witcher 3 picks its size from the GPU's time). FSR takes that with its images at the
+// largest render size and the frame's render size inside them (maxRenderSize, renderSize); its shaders read every input through those two. So the inputs are copied to the
+// corner of images of the largest size, and the history lives through a change. Before, each change made all the images again and dropped the history: the picture broke
+// into pixels and built itself up again, over and over while the camera stood still
+static int in_make(f3_tex *t, const vka_img *im, VkFormat view, VkImageAspectFlags asp, uint32_t w, uint32_t h) {
+    VkImageCreateInfo ci = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .flags = view != im->f.vk ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT : 0, .imageType = VK_IMAGE_TYPE_2D, .format = im->f.vk,
+                            .extent = {w, h, 1}, .mipLevels = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
+                            .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT};
+    if (vk.vkCreateImage(V.dev, &ci, NULL, &t->img)) return 0;
+    VkMemoryRequirements mr; vk.vkGetImageMemoryRequirements(V.dev, t->img, &mr);
+    VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = mr.size, .memoryTypeIndex = vka_mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0)};
+    if (ai.memoryTypeIndex == UINT32_MAX || vk.vkAllocateMemory(V.dev, &ai, NULL, &t->mem) || vk.vkBindImageMemory(V.dev, t->img, t->mem, 0)) return 0;
+    VkImageViewCreateInfo vi = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = t->img, .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = view, .subresourceRange = {asp, 0, 1, 0, 1}};
+    t->levels = 1;
+    return vk.vkCreateImageView(V.dev, &vi, NULL, &t->view) == VK_SUCCESS;
+}
 static void pass(VkCommandBuffer cb, int p, const VkImageView *views, uint32_t gx, uint32_t gy, uint32_t ubo_off) {
     VkWriteDescriptorSet w[16]; VkDescriptorImageInfo ii[16]; VkDescriptorBufferInfo bi[4]; uint32_t n = 0, nb = 0, ni = 0;
     for (const char *k = g_kinds[p]; *k; k++, n++) {
@@ -253,6 +274,63 @@ static void clear(VkCommandBuffer cb, VkImage img, float v0, float v1) {
     VkClearColorValue c = {.float32 = {v0, v1, 0, 0}};
     VkImageSubresourceRange all = {VK_IMAGE_ASPECT_COLOR_BIT, 0, VK_REMAINING_MIP_LEVELS, 0, 1};
     vk.vkCmdClearColorImage(cb, img, VK_IMAGE_LAYOUT_GENERAL, &c, 1, &all);
+}
+
+// ---- Motion check (DM_VK_FSR3_CHECK=1): are the game's motion vectors what the picture did? Motion that arrives as 0 (or turned round) leaves a still picture perfect and
+// breaks the whole of it into pixels as soon as the camera moves, and no other line of a log tells it. About once in 60 evaluations a window of the luma is copied on two
+// frames in a row with the motion of the second; F3_RING evaluations later, when the GPU is past them, the processor finds how far the picture moved and says both
+enum { MC_W = 96, MC_H = 64, MC_IW = 48, MC_IH = 32, MC_PX = MC_W * MC_H, MC_SIZE = MC_PX * 8, MC_LINES = 40 };
+static struct { int state, step, lines; VkBuffer buf; VkDeviceMemory mem; uint8_t *map; uint32_t at, rw, rh, n, bad; } MC;
+static float mc_half(uint16_t h) { uint32_t e = h >> 10 & 31, m = h & 1023; float f = e ? (float)(1024 + m) * exp2f((float)e - 25) : (float)m * exp2f(-24); return h >> 15 ? -f : f; }
+static int mc_ready(void) {
+    if (MC.state) return MC.state > 0;
+    MC.state = -1;
+    VkBufferCreateInfo bi = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = MC_SIZE, .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+    if (vk.vkCreateBuffer(V.dev, &bi, NULL, &MC.buf)) return 0;
+    VkMemoryRequirements mr; vk.vkGetBufferMemoryRequirements(V.dev, MC.buf, &mr);
+    VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = mr.size,
+        .memoryTypeIndex = vka_mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0)};
+    if (ai.memoryTypeIndex == UINT32_MAX || vk.vkAllocateMemory(V.dev, &ai, NULL, &MC.mem) || vk.vkBindBufferMemory(V.dev, MC.buf, MC.mem, 0) ||
+        vk.vkMapMemory(V.dev, MC.mem, 0, VK_WHOLE_SIZE, 0, (void **)&MC.map)) return 0;
+    MC.state = 1;
+    return 1;
+}
+static void mc_copy(VkCommandBuffer cb, VkImage img, VkDeviceSize off) {   // the window sits left of the middle and above it: the player's figure is in the middle
+    VkBufferImageCopy c = {.bufferOffset = off, .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageOffset = {(int32_t)(MC.rw / 4) - MC_W / 2, (int32_t)(MC.rh / 3) - MC_H / 2, 0}, .imageExtent = {MC_W, MC_H, 1}};
+    vk.vkCmdCopyImageToBuffer(cb, img, VK_IMAGE_LAYOUT_GENERAL, MC.buf, 1, &c);
+}
+static float mc_error(const float *was, const float *is, int dx, int dy) {   // the mean difference when the inner window was at +dx, +dy one frame earlier (every second texel)
+    float s = 0;
+    for (int y = 0; y < MC_IH; y += 2) for (int x = 0; x < MC_IW; x += 2) {
+        int i = (y + (MC_H - MC_IH) / 2) * MC_W + x + (MC_W - MC_IW) / 2; s += fabsf(is[i] - was[i + dy * MC_W + dx]); }
+    return s / (float)(MC_IW * MC_IH / 4);
+}
+static void mc_report(void) {
+    static float was[MC_PX], is[MC_PX]; static uint16_t raw[MC_PX * 4]; memcpy(raw, MC.map, sizeof raw);
+    const int mx = (MC_W - MC_IW) / 2, my = (MC_H - MC_IH) / 2;
+    for (int i = 0; i < MC_PX; i++) { was[i] = mc_half(raw[i]); is[i] = mc_half(raw[MC_PX + i]); }
+    float tx = 0, ty = 0, lo = 1e9f, hi = -1e9f, mean = 0; int n = 0;
+    for (int y = my; y < my + MC_IH; y += 2) for (int x = mx; x < mx + MC_IW; x += 2, n++) {
+        const uint16_t *m = raw + 2 * MC_PX + 2 * (y * MC_W + x); float u = mc_half(m[0]) * (float)MC.rw, v = mc_half(m[1]) * (float)MC.rh;
+        tx += u; ty += v; mean += is[y * MC_W + x]; if (u < lo) lo = u; if (u > hi) hi = u; }
+    tx /= (float)n; ty /= (float)n; mean /= (float)n;
+    float best = 1e9f; int bx = 0, by = 0;
+    for (int dy = -my; dy <= my; dy++) for (int dx = -mx; dx <= mx; dx++) { float e = mc_error(was, is, dx, dy); if (e < best) { best = e; bx = dx; by = dy; } }
+    const float none = mc_error(was, is, 0, 0); const int ix = (int)lroundf(tx), iy = (int)lroundf(ty);
+    // Only a picture that moved, has detail and matches itself says anything: a still, flat or changed one is left out, as is a window with near and far things in it
+    if ((bx * bx + by * by < 9 && tx * tx + ty * ty < 9) || none < 0.02f * mean || best > 0.5f * none || hi - lo > 6 || (ix < 0 ? -ix : ix) > mx || (iy < 0 ? -iy : iy) > my) return;
+    const float told = mc_error(was, is, ix, iy), ex = tx - (float)bx, ey = ty - (float)by; const int wrong = ex * ex + ey * ey > 6.25f && told > 1.5f * best;
+    MC.n++; MC.bad += wrong;
+    if (MC.lines++ < MC_LINES) VLOG("FSR 3.1 motion check: the picture moved %d,%d texels, the game said %.1f,%.1f: %s (difference %.4f, by the game's motion %.4f, unmoved %.4f; wrong %u of %u)",
+                                    bx, by, tx, ty, wrong ? "WRONG" : "right", best, told, none, MC.bad, MC.n);
+}
+// Called with this evaluation's luma and motion written and visible to transfers
+static void mc_step(VkCommandBuffer cb, const f3_res *R, int p, uint32_t rw, uint32_t rh, int reset) {
+    if (MC.lines >= MC_LINES || !VKA_ENV("DM_VK_FSR3_CHECK", 0) || rw < 4 * MC_W || rh < 3 * MC_H || !mc_ready()) return;
+    if (MC.step == 1 && !reset && rw == MC.rw && rh == MC.rh) { mc_copy(cb, R->luma[p].img, MC_PX * 2); mc_copy(cb, R->dmv.img, MC_PX * 4); MC.step = 2; MC.at = F.evals; }
+    else if (MC.step == 1) MC.step = 0;
+    else if (MC.step == 2 && F.evals - MC.at > F3_RING) { mc_report(); MC.step = 0; }
+    else if (MC.step == 0 && F.evals % 60 == 0) { MC.rw = rw; MC.rh = rh; mc_copy(cb, R->luma[p].img, 0); MC.step = 1; }
 }
 
 int vka_dlss_fsr3(VkCommandBuffer cb, vka_img *src, VkFormat sfmt, vka_img *dst, int enc, vka_img *depth, vka_img *motion, const p_dlss_t2t *o) {
@@ -294,10 +372,29 @@ int vka_dlss_fsr3(VkCommandBuffer cb, vka_img *src, VkFormat sfmt, vka_img *dst,
     VkImageView vout = direct ? vka_view(dst, dst->f.vk, VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1, NULL) : VK_NULL_HANDLE;
     if (!vcol || !vdep || !vmv || (direct && !vout)) { VRED_ONCE("FSR 3.1: input views (%p %p %p %p)", (void *)vcol, (void *)vdep, (void *)vmv, (void *)vout); return 0; }
 
-    // Images by sizes; the old set goes once the GPU is past it
+    // Images by sizes; the old set goes once the GPU is past it. A second render size for the same output: the size is dynamic, and from here on the images are as large as
+    // the output, which no render size passes (DM_VK_FSR3_DRS=0: images of each size, as before)
     f3_res *R = F.res;
-    if (!R || R->rw != rw || R->rh != rh || R->uw != uw || R->uh != uh || (!direct && (!R->out.img || R->out_fmt != out_fmt))) {
-        f3_res *n = res_make(rw, rh, uw, uh, out_fmt, !direct);
+    const int moved = F.last_rw && (F.last_rw != rw || F.last_rh != rh);
+    if (moved) F.sizes++;
+    if (moved && R && R->uw == uw && R->uh == uh && !F.no_dyn && !F.dyn) { F.dyn = 1; VLOG("FSR 3.1: the scene's size changes (%ux%u, then %ux%u, for %ux%u): the history is kept across sizes", F.last_rw, F.last_rh, rw, rh, uw, uh); }
+    F.last_rw = rw; F.last_rh = rh;
+    vka_img *const ins[3] = {src, depth, motion};
+    const VkFormat in_view[3] = {sfmt ? sfmt : src->f.view ? src->f.view : src->f.vk, depth->f.vk, motion->f.vk};
+    const VkImageAspectFlags in_asp[3] = {VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_ASPECT_COLOR_BIT};
+    int dyn = F.dyn && !F.no_dyn && VKA_ENV("DM_VK_FSR3_DRS", 1) != 0;
+    for (int i = 0; i < 3; i++) if (!(ins[i]->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT)) dyn = 0;
+    uint32_t aw = dyn ? uw : rw, ah = dyn ? uh : rh;
+    int fits = R && R->rw == aw && R->rh == ah && R->uw == uw && R->uh == uh && (direct || (R->out.img && R->out_fmt == out_fmt)) && !!R->in[0].img == dyn;
+    for (int i = 0; fits && dyn && i < 3; i++) fits = R->in_fmt[i] == in_view[i];
+    if (!fits) {
+        f3_res *n = res_make(aw, ah, uw, uh, out_fmt, !direct);
+        for (int i = 0; n && dyn && i < 3; i++) {
+            if (!in_make(&n->in[i], ins[i], in_view[i], in_asp[i], aw, ah)) {   // this device cannot: images of each size, as before
+                VRED("FSR 3.1: input image %d (VkFormat %d) could not be made: the history starts again at each scene size", i, ins[i]->f.vk);
+                F.no_dyn = 1; dyn = 0; aw = rw; ah = rh; res_free(n); n = res_make(aw, ah, uw, uh, out_fmt, !direct);
+            } else n->in_fmt[i] = in_view[i];
+        }
         if (!n) return 0;
         if (R) vka_after(vka_fence_last(), res_free, R);
         F.res = R = n; F.first = 1; F.parity = 0;
@@ -309,13 +406,18 @@ int vka_dlss_fsr3(VkCommandBuffer cb, vka_img *src, VkFormat sfmt, vka_img *dst,
     F.last = now;
     const int first = F.first, reset = first || o->reset || dt_ms > 250.f || VKA_ENV("DM_VK_FSR3_RESET", 0);
     F.first = 0;
+    F.evals++; F.resets += reset != 0;
+    if (F.evals % 1800 == 0) {   // the check of the above in a player's log
+        if (F.sizes || F.pre_moves) VLOG("FSR 3.1: 1800 frames, %u changes of the scene's size (now %ux%u), history dropped %u times, pre-exposure %.3f (%u changes)", F.sizes, rw, rh, F.resets, F.pre, F.pre_moves);
+        F.sizes = F.resets = F.pre_moves = 0;
+    }
 
     // Constants as fsr3upscalerDispatch computes them. The jitter is the game's (input pixels), the motion vector scale the game's (DLSS's: to input pixels);
     // DM_VK_FSR3_JX / _JY / _MX / _MY multiply them (sign checks)
     f3_consts k = {0};
     k.render_size[0] = (int32_t)rw; k.render_size[1] = (int32_t)rh; k.upscale_size[0] = (int32_t)uw; k.upscale_size[1] = (int32_t)uh;
     memcpy(k.previous_render_size, first ? k.render_size : F.prev_rs, 8); memcpy(k.previous_upscale_size, first ? k.upscale_size : F.prev_us, 8);
-    memcpy(k.max_render_size, k.render_size, 8); memcpy(k.max_upscale_size, k.upscale_size, 8);
+    k.max_render_size[0] = (int32_t)aw; k.max_render_size[1] = (int32_t)ah; memcpy(k.max_upscale_size, k.upscale_size, 8);
     {   // reversed infinite depth with a typical camera: only FSR's disocclusion thresholds use it
         const float near_plane = 0.1f, fov = 60.f * 3.14159265f / 180.f, aspect = (float)rw / rh, cot = cosf(0.5f * fov) / sinf(0.5f * fov);
         k.device_to_view_depth[0] = -1.f * (0.f + FLT_EPSILON); k.device_to_view_depth[1] = near_plane;
@@ -332,10 +434,17 @@ int vka_dlss_fsr3(VkCommandBuffer cb, vka_img *src, VkFormat sfmt, vka_img *dst,
     else if (phases < F.phase_count) F.phase_count -= 1;
     k.jitter_phase_count = F.phase_count;
     k.delta_time = dt_ms / 1000.f > 1 ? 1 : dt_ms < 0 ? 0 : dt_ms / 1000.f;
-    k.delta_pre_exposure = 1; k.view_space_to_meters = 1;
+    // The history is in the last frame's pre-exposure (fsr3upscalerDispatch): left at 1, a scene whose exposure adapts looked like changed shading and lost its history
+    float dpe = !reset && F.pre > 0 && F.prev_pre > 0 && VKA_ENV("DM_VK_FSR3_PREEXP", 1) ? F.pre / F.prev_pre : 1;
+    if (!(dpe > 1e-3f && dpe < 1e3f)) dpe = 1;
+    F.pre_moves += dpe != 1; F.prev_pre = F.pre;
+    k.delta_pre_exposure = dpe; k.view_space_to_meters = 1;
     F.frame_index = reset ? 0 : F.frame_index + 1; k.frame_index = F.frame_index;
-    k.velocity_factor = 1; k.reactiveness_scale = 1; k.shading_change_scale = 1; k.accumulation_added_per_frame = 1.f / 3; k.min_disocclusion_accumulation = -1.f / 3;
+    k.velocity_factor = VKA_ENVF("DM_VK_FSR3_VELOCITY", 1); k.reactiveness_scale = 1; k.shading_change_scale = 1; k.accumulation_added_per_frame = 1.f / 3; k.min_disocclusion_accumulation = VKA_ENVF("DM_VK_FSR3_DISOCC", -1.f / 3);
     memcpy(F.prev_rs, k.render_size, 8); memcpy(F.prev_us, k.upscale_size, 8); memcpy(F.prev_jitter, k.jitter, 8);
+    static int said;   // in every log: what a report of a flickering picture is read against
+    if (!said++) VLOG("FSR 3.1: jitter %.3f %.3f, motion scale %.3f %.3f, pre-exposure %.3f, velocity factor %.2f, disocclusion %.2f",
+                      k.jitter[0], k.jitter[1], o->mv[0], o->mv[1], F.pre, k.velocity_factor, k.min_disocclusion_accumulation);
     static int logged;
     if (logged < 3) { logged++; VLOGQ(present, "FSR 3.1 evaluation: %ux%u -> %ux%u, jitter %.3f %.3f, motion scale %.1f %.1f, reset %u, depth format %d, motion format %d",
                                      rw, rh, uw, uh, o->jitter[0], o->jitter[1], o->mv[0], o->mv[1], o->reset, depth->f.vk, motion->f.vk); }
@@ -363,10 +472,19 @@ int vka_dlss_fsr3(VkCommandBuffer cb, vka_img *src, VkFormat sfmt, vka_img *dst,
         memcpy(F.ubo_map + F3_LUT_OFF, lut, sizeof lut);
         VkBufferImageCopy bc = {.bufferOffset = F3_LUT_OFF, .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {128, 1, 1}};
         vk.vkCmdCopyBufferToImage(cb, F.ubo, R->lut.img, VK_IMAGE_LAYOUT_GENERAL, 1, &bc);
+        for (int i = 0; dyn && i < 3; i++) vka_img_barrier(cb, R->in[i].img, ins[i]->aspect, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
         for (size_t i = 0; i < n; i++) if (all[i].img && &all[i] != &R->lut && &all[i] != &R->info) clear(cb, all[i].img, 0, 0);
     }
     clear(cb, R->prev_depth.img, 0, 0); clear(cb, R->spd_atomic.img, 0, 0); clear(cb, R->spd.img, 0, 0);
     if (reset) { clear(cb, R->acc[p].img, 0, 0); clear(cb, R->info.img, -1, 1); }
+    const VkImageView valpha = vcol;   // the alpha's copy at the end reads the game's own image
+    if (dyn) {
+        for (int i = 0; i < 3; i++) {
+            VkImageCopy cp = {.srcSubresource = {in_asp[i], 0, 0, 1}, .dstSubresource = {in_asp[i], 0, 0, 1}, .extent = {rw, rh, 1}};
+            vk.vkCmdCopyImage(cb, ins[i]->img, VK_IMAGE_LAYOUT_GENERAL, R->in[i].img, VK_IMAGE_LAYOUT_GENERAL, 1, &cp);
+        }
+        vcol = R->in[0].view; vdep = R->in[1].view; vmv = R->in[2].view;
+    }
     vka_barrier(cb);
 
     VkImageView exposure = R->info.view, cur_luma = R->luma[p].view;
@@ -388,10 +506,11 @@ int vka_dlss_fsr3(VkCommandBuffer cb, vka_img *src, VkFormat sfmt, vka_img *dst,
       pass(cb, sharpen ? P_ACCS : P_ACC, v, dc(uw, 8), dc(uh, 8), off); }
     if (sharpen) { VkImageView v[] = {exposure, R->up[q].view, vout}; pass(cb, P_RCAS, v, dc(uw, 16), dc(uh, 16), off); }
 #undef MIP
+    vka_barrier(cb); mc_step(cb, R, p, rw, rh, reset);
     // Copy FSR 3.1's upscaled RGB into dst while preserving the input colour's alpha (sampled bilinearly with the frame's jitter, as GSR2/FSR 1 RCAS does)
     vka_barrier(cb);
     if (!vka_dlss_scale_alpha(cb, direct ? vout : R->out.view, 0, 0, (int)uw, (int)uh, uw, uh,
-                              vcol, k.jitter[0], k.jitter[1], (int)rw, (int)rh, rw, rh,
+                              valpha, k.jitter[0], k.jitter[1], (int)rw, (int)rh, rw, rh,
                               dst, 0, d->xoffset, d->yoffset, (int)ow, (int)oh, enc)) { F.parity = q; return 0; }
     vka_barrier(cb);
     F.parity = q;

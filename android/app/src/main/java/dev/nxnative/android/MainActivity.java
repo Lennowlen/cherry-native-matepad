@@ -1107,13 +1107,13 @@ public final class MainActivity extends Activity {
         sharpRow.value(GameUpscaler.sharpName(GameUpscaler.sharp(this)));
         sharpRow.view.setVisibility(View.GONE);   // EVOLVED: 274 §4 — belonged to the old global Upscaler (GameUpscaler), now gone
         drsRow.value(Prefs.DRS_NAMES[Prefs.drs(this)]);
-        lsfgRow.value(!BuildConfig.NX_LSFG ? Tx.s(R.string.home_not_in_this_build) : Lsfg.on(this) ? Lsfg.label(this, null) + (Lsfg.find(this) == null ? Tx.s(R.string.home_lossless_dll_missing) : "") : Tx.s(R.string.game_off));
+        lsfgRow.value(!BuildConfig.NX_LSFG ? Tx.s(R.string.home_not_in_this_build) : Lsfg.label(this, null));
         dispRow.value(Tx.arr(R.array.arr_display)[Prefs.stretch(this) ? 1 : 0]);
         sizeRow.value(GameSettings.sizeNames()[GameSettings.sizeIndex(Prefs.pictureSize(this))]);
         lookRow.value(GameSettings.touchLookValue(this, null));
         motionRow.value(Prefs.MOTION_NAMES[Prefs.motionSens(this)]);
         panelRow.value(Tx.arr(R.array.arr_panel_look)[Prefs.panelSize(this)] + " · " + Tx.arr(R.array.arr_panel_look)[Prefs.panelText(this)]);
-        oneRow.value(playerOneLabel());
+        refreshPlayerLabel();
         GpuDriver.Info d = GpuDriver.selected(this);
         gpuRow.value(d == null ? Tx.s(R.string.common_system) : d.label());
         timeRow.value(TimeOfDay.label(this));
@@ -1205,6 +1205,7 @@ public final class MainActivity extends Activity {
     /** The bananas stop while the screen is covered (a game, the self-test, settings) or off */
     @Override protected void onPause() {
         resumed = false;
+        ++pickerRequest; ++labelRequest;
         UsersUi.commitName(this);
         bananas.setRunning(false);
         Ondevice.pause(this);
@@ -2261,6 +2262,7 @@ public final class MainActivity extends Activity {
         if (request == PICK_DLL) {
             String err = Lsfg.install(this, data.getData());
             Toast.makeText(this, err == null ? Tx.s(R.string.home_lossless_dll_installed) : Tx.s(R.string.home_lossless_dll_not_installed, err), Toast.LENGTH_LONG).show();
+            refreshSettings();   // Frame generation's row: no more "Lossless.dll missing"
             return;
         }
         String path = PathUtil.treeToPath(data.getData());
@@ -2771,14 +2773,16 @@ public final class MainActivity extends Activity {
     private void frameGen() {
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
-        File dll = Lsfg.find(this);
-        Lsfg.rows(this, box, Lsfg.note + (dll != null ? "" : Tx.s(R.string.game_put_dll_in_documents)), () -> {}, null);   // the default of every game without its own
+        Lsfg.rows(this, box, null, () -> {}, null);   // the default of every game without its own
         Ui.add(box, Ui.small(this, Tx.s(R.string.home_ported_from_eden_gpl_3)), 10);
         Ui.sheet(this, Tx.s(R.string.home_frame_generation), box).setPositiveButton(Tx.s(R.string.common_done), null).setOnDismissListener(d -> refreshSettings())
-                .setNeutralButton(Tx.s(R.string.home_pick_lossless_dll), (d, w) -> {
-                    Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*");
-                    startActivityForResult(i, PICK_DLL);
-                }).show();
+                .setNeutralButton(Tx.s(R.string.home_pick_lossless_dll), (d, w) -> pickLosslessDll()).show();
+    }
+
+    /** The system's file picker for Lossless.dll (onActivityResult: Lsfg.install); choosing LSFG with none found opens it too (Lsfg.rows) */
+    void pickLosslessDll() {
+        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*");
+        startActivityForResult(i, PICK_DLL);
     }
 
     private void shareLog() { shareLog((String) null); }
@@ -2846,31 +2850,48 @@ public final class MainActivity extends Activity {
                 .setNegativeButton(Tx.s(R.string.common_cancel), null).show();
     }
 
-    /** The gamepads connected now (GameActivity.gamepadLike): descriptor and name */
-    private static java.util.List<String[]> gamepadsNow() {
-        java.util.List<String[]> out = new java.util.ArrayList<>();
-        for (int id : android.view.InputDevice.getDeviceIds()) {
-            android.view.InputDevice d = android.view.InputDevice.getDevice(id);
-            if (GameActivity.gamepadLike(d)) out.add(new String[] {d.getDescriptor(), d.getName()});
-        }
-        return out;
-    }
-    private String playerOneLabel() {
+    private int pickerRequest, labelRequest;
+
+    private void refreshPlayerLabel() {
+        int request = ++labelRequest;
         String chosen = Prefs.padFirst(this);
-        if (chosen.isEmpty()) return Tx.s(R.string.game_automatic);
-        for (String[] p : gamepadsNow()) if (p[0].equals(chosen)) return p[1];
-        return Tx.s(R.string.settings_player_one_away);
+        if (chosen.isEmpty()) { oneRow.value(Tx.s(R.string.game_automatic)); return; }
+        Background.LOOK.execute(() -> {
+            String name = null;
+            for (int id : android.view.InputDevice.getDeviceIds()) {
+                android.view.InputDevice d = android.view.InputDevice.getDevice(id);
+                if (GameActivity.gamepadLike(d) && chosen.equals(d.getDescriptor())) { name = d.getName(); break; }
+            }
+            String label = name;
+            runOnUiThread(() -> {
+                if (request == labelRequest && !isFinishing() && !isDestroyed())
+                    oneRow.value(label == null ? Tx.s(R.string.settings_player_one_away) : label);
+            });
+        });
     }
     /**
      * Settings › Player 1 (PadOrder): Automatic or one of the gamepads connected now, kept by the device's descriptor; the same setting as the in-game panel's Player 1.
      * It names a physical device, so every game shares it (no per-game value)
      */
     private void playerOne() {
-        java.util.List<String[]> pads = gamepadsNow();
+        int request = ++pickerRequest;
+        Background.LOOK.execute(() -> {
+            java.util.List<PadOrder.Pad> pads = new java.util.ArrayList<>();
+            for (int id : android.view.InputDevice.getDeviceIds()) {
+                android.view.InputDevice d = android.view.InputDevice.getDevice(id);
+                if (GameActivity.gamepadLike(d)) pads.add(GameActivity.pad(d));
+            }
+            runOnUiThread(() -> {
+                if (request == pickerRequest && resumed && hasWindowFocus() && !isFinishing() && !isDestroyed())
+                    showPlayerOne(pads);
+            });
+        });
+    }
+    private void showPlayerOne(java.util.List<PadOrder.Pad> pads) {
         String chosen = Prefs.padFirst(this);
         java.util.List<String> names = new java.util.ArrayList<>(), keys = new java.util.ArrayList<>();
         names.add(Tx.s(R.string.game_automatic)); keys.add("");
-        for (String[] p : pads) { names.add(p[1]); keys.add(p[0]); }
+        for (PadOrder.Pad p : PadOrder.ranked(pads, chosen)) { names.add(p.name); keys.add(p.key); }
         if (!chosen.isEmpty() && !keys.contains(chosen)) { names.add(Tx.s(R.string.settings_player_one_away)); keys.add(chosen); }   // the one chosen, while it is not connected
         pick(Tx.s(R.string.game_player_1), names.toArray(new String[0]), Math.max(0, keys.indexOf(chosen)), w -> Prefs.padFirst(this, keys.get(w)));
     }

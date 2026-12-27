@@ -6,8 +6,9 @@ import java.util.Locale;
  * PackService's automatic pause (ONDEVICE.md "The service and the screen"), with no Android classes so PackPolicyJvmTest runs it:
  * <ul>
  * <li>battery below 20 % and not charging: the job waits (the card says battery, never heat);</li>
- * <li>heat never pauses it: from thermal status SEVERE (3) the next step starts with ONE worker ({@link #workers}), never none. At critical status Android itself may close the
- *     app; the next start goes on from the step's kept results.</li>
+ * <li>heat never pauses it: from thermal status CRITICAL (4) the next step starts with two workers at most ({@link #workers}). SEVERE (3) keeps them all: a step keeps its count to
+ *     its end, so one started right after a game (skin at 50 C) stayed at one worker for hours, while one started cool passed through SEVERE with all of them anyway. At critical status
+ *     Android itself may close the app; the next start goes on from the step's kept results.</li>
  * </ul>
  * Jobs an older app paused for heat ("thermal") go on by themselves: {@link #reason} no longer returns it.
  */
@@ -32,8 +33,10 @@ final class PackPolicy {
     /** Whether Go on anyway applies: never, there is no heat pause to lift */
     static boolean canOverride(String reason, int thermal) { return false; }
 
-    /** The workers a step uses: what it would (wanted), one from SEVERE heat, never fewer than one */
-    static int workers(int wanted, int thermal) { return thermal >= SEVERE ? 1 : Math.max(1, wanted); }
+    static final int CRITICAL_WORKERS = 2;
+
+    /** The workers a step uses: what it would (wanted), at most {@link #CRITICAL_WORKERS} from CRITICAL heat, never fewer than one */
+    static int workers(int wanted, int thermal) { return Math.max(1, thermal >= CRITICAL ? Math.min(CRITICAL_WORKERS, wanted) : wanted); }
 
     static String thermalName(int s) {
         switch (s) {

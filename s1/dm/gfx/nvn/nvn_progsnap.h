@@ -4,6 +4,8 @@
 // heap reused their memory before the replay got there, so the replay read a nonsense stage list (a NULL control section, then one at 0x4000000003) and crashed
 // hashing it (keys_hash). The record now holds its own copy, as records with textures do (hle_nvn.c tex_snap). Free of locks, so dm/host/tests/t_nvn_progsnap.c can check it
 #pragma once
+#include <stdlib.h>
+#include <string.h>
 #include "nvn_obj.h"
 
 #define PROG_MAGIC MAGIC('P', 'R', 'O', 'G')        // nvnProgramInitialize
@@ -25,6 +27,26 @@ static inline int nvn_prog_snap_key(const prog_t *p, unsigned st, uint8_t out[8]
     const prog_snap_t *s = (const prog_snap_t *)p;
     if (!(s->ok >> st & 1)) return 0;
     memcpy(out, s->key[st], 8); return 1;
+}
+// The copy a BindProgram record names is the host's, not bytes of the record (nvn_record.c ps_bind): the record keeps the 16 bytes it had before the copy came. A game
+// sizes a command buffer for what NVN writes: DRAGON QUEST XI S (Unreal Engine 4.18) gives the command buffer it builds its pipelines in a fixed block and asserts
+// in its memory callback ("PSO CommandMemory OOM Event"), and with the copy in the record (192 bytes for 24) that block ran out before the title screen.
+// One copy per program serial, found again at the next bind of that serial; a serial is new at every SetShaders, so a copy changes only when the keys come later
+// (a program whose code was not placed at SetShaders) or the object is no longer what was copied: then the bind makes another, and records that name the old
+// one still read it. Copies are never freed: a record may be replayed long after its program's finalize (a command handle the game calls every frame).
+// nvn_prog_snap_same: whether the copy s is what a bind of p with these keys would make
+static inline int nvn_prog_snap_same(const prog_snap_t *s, const prog_t *p, const uint8_t (*key)[8], uint8_t ok) {
+    if (!key) ok = 0;
+    if (s->p.magic != PROG_SNAP_MAGIC || s->p.serial != p->serial || s->p.nstage != p->nstage || s->ok != ok || memcmp(s->p.sd, p->sd, sizeof p->sd)) return 0;
+    for (unsigned st = 0; st < 6; st++) if ((ok >> st & 1) && memcmp(s->key[st], key[st], 8)) return 0;
+    return 1;
+}
+// The copies' storage: chunks that are never moved or freed, so a record's pointer stays good. NULL when memory is out (the caller then binds the object itself)
+#define PROG_SNAP_CHUNK 256
+typedef struct prog_snap_chunk { struct prog_snap_chunk *next; unsigned n; prog_snap_t s[PROG_SNAP_CHUNK]; } prog_snap_chunk;
+static inline prog_snap_t *nvn_prog_snap_new(prog_snap_chunk **head) {
+    if (!*head || (*head)->n == PROG_SNAP_CHUNK) { prog_snap_chunk *c = calloc(1, sizeof *c); if (!c) return NULL; c->next = *head; *head = c; }
+    return &(*head)->s[(*head)->n++];
 }
 // Whether the replay may read p's stages: an initialized program object or a record's copy. Anything else is memory the game finalized or reused
 static inline int nvn_prog_is_program(const prog_t *p) { return p && (p->magic == PROG_MAGIC || p->magic == PROG_SNAP_MAGIC); }

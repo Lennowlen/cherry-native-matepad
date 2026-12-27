@@ -11,4 +11,16 @@
     <string name="er_fps60_off">The game keeps its own 30 or 40 fps limit.</string>
     <string name="ctrl_dock">Switch to Docked</string>
     <string name="ctrl_dock_hint">The game asked for the controllers again: some games take only one player in handheld mode. Switch to Docked, then press OK.</string>
+    <string name="w3_output_own">The game\'s own (720p handheld, 1080p docked)</string>
+    <string name="w3_scene_half">Dynamic, down to %1$s</string>
+    <string name="w3_shadows">Sun shadows</string>
+    <string name="w3_sharpen">The game\'s extra sharpening</string>
+    <string name="w3_scene_sharp">Sharper (sized for 30 fps, more GPU)</string>
+    <string name="w3_scene_fixed">Fixed: %1$s</string>
+    <string name="w3_textures">Textures in motion</string>
+    <string name="w3_steady">Plants and motion (FSR 3.1)</string>
+    <string name="w3_steady_more">Steadier</string>
+    <string name="w3_steady_own">FSR\'s default</string>
+    <string name="w3_shadows_own">The game\'s own</string>
+    <string name="w3_shadows_light">Lighter (half the detail)</string>
 </resources>

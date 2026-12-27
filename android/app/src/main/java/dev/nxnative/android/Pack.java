@@ -242,6 +242,7 @@ final class Pack {
         // (log "preparing shaders"). The S2 check kept a finished BotW on "Prepare" and never "Ready"
         if (titleId != null && Chains.s1(titleId)) return null;
         Profile prof = Profile.of(titleId);
+        if (prof != null && prof.guestVulkanBuild() != null) return null;   // a Switch 2 game that draws with its own Vulkan (Mewgenics): no NVN shaders, so no library to have
         String inputs = prof == null ? "unknown" : prof.shaderInputs;
         File lib = libraryOf(dir);
         if (lib != null) {

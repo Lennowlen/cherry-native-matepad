@@ -66,6 +66,7 @@ typedef struct {
     int txn_root;                    // canonical mount entry for this backing transaction, or -1
     int save;                        // mounted as save data (a transaction, or its read-only fallback): Unmount frees its name (h_fs_Unmount)
     int held;                        // a save the game has mounted and not unmounted since: another mount of its name fails (mount_rom_ex)
+    int ro_err;                      // a save that fell back to read-only and is set up again at the next mount of its name: the errno reported for it (mount_rom_ex), else 0
     _Atomic int poison;              // failure state belongs to this backing, not to the process
     _Atomic uint64_t first_write_ns;
 } mount_t;
@@ -249,7 +250,7 @@ static int dm_fs_test_fail(const char *pt) {
     return 0;
 }
 static int in_txn_dir(const char *hp) { return save_txn_from_path(hp); }
-static int rm_tree(const char *p);
+static int rm_tree(const char *p), rm_guest_tree(const char *hp);
 // Reads and checks a RomFS image's header and index; NULL (and a red line) when it is not a complete image. A NUP container package
 // ("<file>.nup[:<selector>]", nup_image.h, peanuts-docs/development/android/NUP.md) opens as an image too
 static romfs_img *img_open(const char *path) {
@@ -347,11 +348,18 @@ static int img_path_ex(const char *p, int *mi, int64_t *k, int hold_ref, int *si
 static int img_path(const char *p, int *mi, int64_t *k) { return img_path_ex(p, mi, k, 0, NULL, NULL); }
 static int img_path_ref(const char *p, int *mi, int64_t *k, int *si, uint16_t *gen) { return img_path_ex(p, mi, k, 1, si, gen); }
 // PEANUTS end
+// PEANUTS: the commit folder is mid-update while a failed commit's journal (.pend1 / .pend2) is pending: recover it, then say whether a marker remains (a clone of it would be a mix)
+static int save_journal_pending(const char *dir) {
+    plat_swap_recover(dir);
+    char pm[1200]; snprintf(pm, sizeof pm, "%s.pend1", dir); if (!access(pm, F_OK) || (errno != ENOENT && errno != ENOTDIR)) return 1;
+    snprintf(pm, sizeof pm, "%s.pend2", dir); return !access(pm, F_OK) || (errno != ENOENT && errno != ENOTDIR);
+}
 // soft: game files that cannot be opened answer "target not found" with a [RED] line instead of stopping the host (add-on content: the game runs without that DLC)
 // PEANUTS: the RomFS overlay is attached inside the RomFS mount
 // rom: the game's own RomFS (nn::fs::MountRom, under whatever name the game gives it: "rom", Trinity's "data", ...): the mods' folders (DM_ROMFS_OVERLAY) attach to it
 // PEANUTS: rom 2 is the SD card (h_fs_MountSdCard): the mods' SD card folders (DM_SDCARD_OVERLAY) attach to it the same way
 static Result mount_rom_ex(const char *name, const char *dir, int ro, int txn, int soft, int rom, int scratch) {
+    int again = -1;   // the entry of a save to be set up again
     pthread_once(&g_txn_lock_once, txn_locks_init);
     PATH_LOCK(); pthread_mutex_lock(&g_lock);
     for (int i = 0; i < g_nmnt; i++)
@@ -368,6 +376,10 @@ static Result mount_rom_ex(const char *name, const char *dir, int ro, int txn, i
             // rely on it: each mounts "savedir", retries every 100 ms while the mount fails, and serializes into one buffer they share; answered with success, an autosave
             // and a profile save ran at once and one file was written with the other's bytes
             if (txn && g_mnt[i].held) { pthread_mutex_unlock(&g_lock); return RES_MOUNT_NAME_EXISTS; }
+            // A save that fell back to read-only and was unmounted since (one user: Unmount leaves the entry) is set up again as at its first mount: the storage may have
+            // room by now. The entry has no transaction, so no write of the game's is dropped. Not after an unfinished journal (ro_err 0): the next start finishes it before the
+            // game reads anything (Peanuts PR 3989)
+            if (txn && g_mnt[i].ro_err) { again = i; break; }
             // A save mounted under a name that keeps another user's save (one user: Unmount leaves the entry): the name keeps the save it has, which the game then reads
             // as the other user's
             if (txn && g_mnt[i].save && g_mnt[i].commit[0] && strcmp(g_mnt[i].commit, dir)) LOG("[RED] fs mount %s: the name still holds the save %s, not %s (no Unmount before it)", name, g_mnt[i].commit, dir);
@@ -376,7 +388,7 @@ static Result mount_rom_ex(const char *name, const char *dir, int ro, int txn, i
         }
     // PEANUTS begin: take an entry an Unmount freed, unless a mounted entry still shares its transaction (txn_root) or save fds are still open on it:
     // a game that mounts and unmounts its save or add-on content again and again then reuses entries instead of filling the table
-    int s = g_nmnt;
+    int s = again >= 0 ? again : g_nmnt, said = again >= 0 ? g_mnt[again].ro_err : 0;
     for (int f = 0; f < g_nmnt && s == g_nmnt; f++) {
         if (g_mnt[f].name[0]) continue;
         int used = 0; for (int j = 0; j < g_nmnt && !used; j++) used = g_mnt[j].name[0] && g_mnt[j].txn_root == f;
@@ -390,7 +402,7 @@ static Result mount_rom_ex(const char *name, const char *dir, int ro, int txn, i
     if (s == g_nmnt && g_nmnt >= MAX_MOUNT) die("mount table full");
     strlcpy(g_mnt[s].name, name, sizeof g_mnt[0].name);
     g_mnt[s].ro = ro; g_mnt[s].overlay[0] = 0; g_mnt[s].commit[0] = 0;
-    g_mnt[s].txn_root = -1; g_mnt[s].save = txn; g_mnt[s].scratch = scratch; g_mnt[s].held = txn;
+    g_mnt[s].txn_root = -1; g_mnt[s].save = txn; g_mnt[s].scratch = scratch; g_mnt[s].held = txn; g_mnt[s].ro_err = 0;
     g_mnt[s].img_slot = -1; g_mnt[s].mount_refs = txn ? 0 : 1;   // PEANUTS: non-save mount refcount and detached image slot
     atomic_store(&g_mnt[s].poison, 0);
     atomic_store(&g_mnt[s].first_write_ns, 0);
@@ -406,13 +418,11 @@ static Result mount_rom_ex(const char *name, const char *dir, int ro, int txn, i
         g_mnt[s].txn_root = g_mnt[k].txn_root;
     } else if (txn) {
         char work[1100], neu[1100]; snprintf(work, sizeof work, "%s.work", dir); snprintf(neu, sizeof neu, "%s.new", dir);
-        plat_swap_recover(dir);   // a commit killed inside the file-level swap (plat_rename_swap on Android: the save folder is updated in place) is finished
+        int pend = save_journal_pending(dir);
         {   // PEANUTS: a stopped reclone's journal on the work directory goes with it: the work directory is made again below
             char wj[1200]; snprintf(wj, sizeof wj, "%s.pend1", work); unlink(wj); snprintf(wj, sizeof wj, "%s.pend2", work); unlink(wj);
             snprintf(wj, sizeof wj, "%s.re", work); if (!access(wj, F_OK)) rm_tree(wj);
         }
-        // PEANUTS: a journal the recovery above could not finish (a full disk, an I/O error) still needs its .new: keep it, and the save, for the next mount
-        int pend = 0; { char pj[1200]; snprintf(pj, sizeof pj, "%s.pend1", dir); pend = !access(pj, F_OK); snprintf(pj, sizeof pj, "%s.pend2", dir); pend |= !access(pj, F_OK); }
         mkdir(dir, 0755);
         const char *why = NULL;
         int fresh = !pend && !access(work, F_OK) && !plat_update_tree(dir, work);   // PEANUTS: !pend
@@ -422,8 +432,8 @@ static Result mount_rom_ex(const char *name, const char *dir, int ro, int txn, i
         else if (!access(neu, F_OK) && rm_tree(neu)) why = "cannot clear the .new left over from last time";
         else if (dm_fs_test_fail("mountclone") || plat_clone_tree(dir, work))   // ENOTSUP: HFS+ and exFAT can neither clone nor swap directories (RENAME_SWAP), so no transaction can work on them
             why = errno == ENOTSUP ? "the save folder's filesystem cannot clone directories (save transactions need APFS: set DM_SAVE to a folder on an APFS volume)" : "cloning the work directory failed";
-        if (why) { txn_err = errno ? errno : EIO; g_mnt[s].ro = 1; strlcpy(g_mnt[s].dir, dir, sizeof g_mnt[0].dir);
-            LOG("[RED] save transaction: %s (%s, errno=%d) -- mounting the committed directory %s read-only instead: saves cannot be written this session, the committed version is unchanged", why, work, txn_err, dir); }
+        if (why) { txn_err = errno ? errno : EIO; g_mnt[s].ro = 1; g_mnt[s].ro_err = pend ? 0 : txn_err; strlcpy(g_mnt[s].dir, dir, sizeof g_mnt[0].dir);
+            if (txn_err != said) LOG("[RED] save transaction: %s (%s, errno=%d) -- mounting the committed directory %s read-only instead: saves cannot be written this session%s, the committed version is unchanged", why, work, txn_err, dir, pend ? "" : " unless a later mount of the save can set it up"); }
         else {
             strlcpy(g_mnt[s].commit, dir, sizeof g_mnt[0].commit);
             g_mnt[s].txn_root = s;
@@ -466,6 +476,7 @@ static Result mount_rom_ex(const char *name, const char *dir, int ro, int txn, i
     int reused = s < g_nmnt; if (!reused) g_nmnt++;
     char shown[sizeof g_mnt[0].dir]; strlcpy(shown, txn ? g_mnt[s].dir : dir, sizeof shown); int ov = g_mnt[s].overlay[0] != 0;   // read under the lock: an Unmount and a later mount may take the entry again
     pthread_mutex_unlock(&g_lock);
+    if (txn_err && txn_err == said) return RES_OK;   // still read-only for the reason already reported
     if (txn_err) front_save_failed(txn_err);
     if (!ro && !txn) mkdir(dir, 0755);
     LOG("fs mount %s: → %s%s%s%s", name, shown, ro || txn_err ? " (read-only)" : txn ? " (transactional save: work directory, swapped in atomically on Commit)" : "", ov ? " (overlay first)" : "", reused ? " (an unmounted entry taken again)" : "");
@@ -953,7 +964,8 @@ HLE_FORCE("_ZN2nn2fs17MountCacheStorageEPKci", "fsp-srv; cache storage → host 
     char b[1100]; cache_dir(index, b, sizeof b); mkdir(b, 0755); return mount(name, b, 0);
 }
 HLE_FORCE("_ZN2nn2fs18DeleteCacheStorageEi", "fsp-srv; cache storage → deletes the host directory", Result, h_fs_DeleteCache, int index) {
-    char b[1100]; rm_tree(cache_dir(index, b, sizeof b)); return RES_OK;
+    PATH_LOCK();
+    char b[1100]; rm_guest_tree(cache_dir(index, b, sizeof b)); return RES_OK;
 }
 HLE_FORCE("_ZN2nn2fs17MountCacheStorageEPKc", "fsp-srv; cache storage 0 → host directory (SDK 11 one-argument form, Monster Hunter Rise)", Result, h_fs_MountCache0, const char *name) { return h_fs_MountCache(name, 0); }
 // Save data size (Monster Hunter Rise, SDK 11): the save directory has no size of its own, so it reports 256 MB of data and journal, more than a game asks for; extending succeeds without doing anything
@@ -1110,12 +1122,6 @@ static void *save_watch_main(void *arg) {
 static pthread_once_t g_save_watch_once = PTHREAD_ONCE_INIT;
 static void save_watch_start(void) { pthread_t t; pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED); pthread_create(&t, &at, save_watch_main, NULL); pthread_attr_destroy(&at); }
 uint64_t dm_fs_commit_count(void) { return atomic_load(&g_save_commits); }
-// PEANUTS: the commit folder is mid-update while a failed commit's journal (.pend1 / .pend2) is pending: recover it, then say whether a marker remains (a clone of it would be a mix)
-static int save_journal_pending(const char *dir) {
-    plat_swap_recover(dir);
-    char pm[1200]; snprintf(pm, sizeof pm, "%s.pend1", dir); if (!access(pm, F_OK)) return 1;
-    snprintf(pm, sizeof pm, "%s.pend2", dir); return !access(pm, F_OK);
-}
 // The cloud sender's copy of a committed save (save_sync.c): a Commit holds both locks for its clone and swap, so the clone taken under them is one whole committed version
 int dm_fs_clone_committed(const char *dir, const char *to) {
     PATH_LOCK(); pthread_mutex_lock(&g_lock);
@@ -1749,36 +1755,44 @@ static int rm_entry(const char *c) {
     struct stat st; if (lstat(c, &st)) return -1;
     return S_ISDIR(st.st_mode) ? rm_tree(c) : unlink(c);
 }
-static int rm_tree(const char *p) {
-    struct stat st; if (lstat(p, &st)) return -1;
-    if (!S_ISDIR(st.st_mode)) { errno = ENOTDIR; return -1; }   // a symlink to a directory is not entered: opendir would follow it and empty its target
+static int empty_dir(const char *p) {   // the folder itself stays; what cannot be deleted is left, the rest goes all the same, and errno is the first failure's
     DIR *d = opendir(p); if (!d) return -1;
-    struct dirent *e; char c[1024]; int rc = 0;
+    struct dirent *e; char c[1024]; int err = 0;
     while ((e = readdir(d))) {
         if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
         snprintf(c, sizeof c, "%s/%s", p, e->d_name);
-        rc |= rm_entry(c);
+        if (rm_entry(c) && !err) err = errno;
     }
     closedir(d);
-    return rc | rmdir(p);
+    if (err) errno = err;
+    return err ? -1 : 0;
+}
+static int rm_tree(const char *p) {
+    struct stat st; if (lstat(p, &st)) return -1;
+    if (!S_ISDIR(st.st_mode)) { errno = ENOTDIR; return -1; }   // a symlink to a directory is not entered: opendir would follow it and empty its target
+    return empty_dir(p) ? -1 : rmdir(p);
+}
+// The folder a mount stands on stays, whatever the game deletes ("save:/" and all in it): with a save's gone, nothing could be made in it and no Commit went through until the
+// game was started again, and the player lost what was played since. The SD card, cache and temporary storage were lost until the game mounted them again
+static int mount_root(const char *hp) {
+    for (int i = 0; i < g_nmnt; i++) if (g_mnt[i].name[0] && !strcmp(g_mnt[i].dir, hp)) return 1;
+    return 0;
+}
+static int rm_guest_tree(const char *hp) {
+    if (!mount_root(hp)) return rm_tree(hp);
+    if (!empty_dir(hp)) return 0;
+    int e = errno;
+    LOG("[RED] fs: the root %s of a mount could not be emptied errno=%d: what is left in it stays", hp, e);
+    errno = e; return -1;
 }
 HLE_FORCE("_ZN2nn2fs26DeleteDirectoryRecursivelyEPKc", "fsp-srv → recursive delete (only inside writable mounts)", Result, h_fs_DeleteDirRec, const char *path) { dm_thread_service_request();
     if (is_save_path(path)) dm_thread_save_request();   // PEANUTS: #299
-    HP(path); RW(); return rm_tree(hp) ? err_res("rmtree", hp) : RES_OK;
+    HP(path); RW(); return rm_guest_tree(hp) ? err_res("rmtree", hp) : RES_OK;
 }
 // empty a directory and keep the directory itself (13 Sentinels)
 HLE_FORCE("_ZN2nn2fs25CleanDirectoryRecursivelyEPKc", "fsp-srv → recursively deletes the directory's contents and keeps the directory (only inside writable mounts)", Result, h_fs_CleanDirRec, const char *path) { dm_thread_service_request();
     if (is_save_path(path)) dm_thread_save_request();   // PEANUTS: #299
-    HP(path); RW();
-    DIR *d = opendir(hp); if (!d) return err_res("cleandir", hp);
-    struct dirent *e; char c[1024]; int rc = 0;
-    while ((e = readdir(d))) {
-        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
-        snprintf(c, sizeof c, "%s/%s", hp, e->d_name);
-        rc |= rm_entry(c);
-    }
-    closedir(d);
-    return rc ? err_res("cleandir", hp) : RES_OK;
+    HP(path); RW(); return empty_dir(hp) ? err_res("cleandir", hp) : RES_OK;
 }
 // file data cache (a global read cache in the fs process): the host reads through the page cache and leaves the buffer unused
 HLE_FORCE("_ZN2nn2fs25EnableGlobalFileDataCacheEPvm", "fsp-srv global read cache; unused by the host", void, h_fs_EnableGlobalCache, void *buf, size_t sz) { (void)buf; (void)sz; }
@@ -1791,12 +1805,21 @@ HLE_FORCE("_ZN2nn2fs26DisableGlobalFileDataCacheEv", "fsp-srv global read cache;
 // SDK 11 (Metroid Dread): delete an empty directory
 HLE_FORCE("_ZN2nn2fs15DeleteDirectoryEPKc", "fsp-srv → rmdir(2) (the directory must be empty)", Result, h_fs_DeleteDir, const char *path) { dm_thread_service_request();
     if (is_save_path(path)) dm_thread_save_request();   // PEANUTS: #299
-    HP(path); RW(); return rmdir(hp) ? err_res("rmdir", hp) : RES_OK;
+    HP(path); RW();
+    if (mount_root(hp)) {   // stays (above): an empty one is as good as deleted
+        DIR *d = opendir(hp); if (!d) return err_res("rmdir", hp);
+        int n = 0; while (n < 3 && readdir(d)) n++;   // "." and ".."
+        closedir(d);
+        if (n < 3) return RES_OK;
+        errno = ENOTEMPTY; return err_res("rmdir", hp);
+    }
+    return rmdir(hp) ? err_res("rmdir", hp) : RES_OK;
 }
 static Result rename_entry(const char *from, const char *to) {
     HP(from); RW(); char hp2[1024];
     if (!host_path_ex(to, hp2, sizeof hp2, NULL, 1)) return err_res("rename path", to);
     if (!access(hp2, F_OK)) return RES_PATH_EXISTS;
+    if (mount_root(hp)) { errno = EBUSY; return err_res("rename a mount's root", hp); }
     if (rename(hp, hp2)) return err_res("rename", hp);
     if (dm_fs_test_fail("guestname") || set_guest_name(hp2, to)) { int e = errno ? errno : EIO;
         if (dm_fs_test_fail("renameback") || rename(hp2, hp)) {   // the rollback fails too: the file stays at the new path with wrong guest-name metadata; do not exit -- inside a transactional save, this transaction's commit is refused (committed version unchanged; recloning restores it)

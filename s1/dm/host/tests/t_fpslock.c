@@ -291,8 +291,9 @@ static void thermal_check(void) {
 }
 
 static void limit_state_check(void) {
-    uint32_t selected = 0;
-    dm_fps_limit_state = &selected;
+    uint32_t words[2] = {0};
+    #define selected words[0]
+    dm_fps_limit_state = words;
     setenv("DM_FPS_LIMIT", "30", 1);
     dm_fps_step_fold();
     assert(selected == 30 && !dm_fps_limit_step() && nxhost_fps_limit_get() == 30);
@@ -305,6 +306,10 @@ static void limit_state_check(void) {
     assert(selected == 30 && !dm_fps_limit_step() && nxhost_fps_limit_get() == 30);
     nxhost_fps_limit_set(0);
     assert(selected == 0 && !dm_fps_limit_step() && nxhost_fps_limit_get() == 0);
+    dm_fps_target_set(60, "test"); assert(words[1] == 1);   // the 60 Hz word follows the cap while the game runs
+    dm_fps_target_set(30, "test"); assert(words[1] == 0);
+    dm_fps_target_set(0, "test"); assert(words[1] == 0);
+    #undef selected
     dm_fps_limit_state = NULL;
 }
 

@@ -38,3 +38,5 @@ shader_note	Resident Evil 4 shaders
 # ---- Graphics ----
 # the game calls nvnDeviceSetDepthMode with near = 0 (the host log: depth mode near=0)
 depth_mode	zero
+# The RE Engine's prepass and material vertex shaders give depths a few ulps apart on mobile drivers: EQUAL drawn as LEQUAL / GEQUAL (docs/reference/rendering.md)
+depth_eq_relax	1

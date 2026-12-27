@@ -11,6 +11,7 @@
 #include "vka_fd_alias.h"
 #include "../../peanuts/peanuts_memory_probe.h"   // PEANUTS: guest-buffer remap probe (#47)
 #include "vka_tlsig.h"
+#include "vka_sblk.h"
 #include "vk_android.h"   // PEANUTS: vka_guest_enabled
 #include "vka_auto.h"
 #include "vka_crumb.h"
@@ -469,7 +470,7 @@ static int init_once(void) {
     { const char *mali_env = getenv("DM_VK_MALI_STAGING");
       if (mali_env && *mali_env) V.mali_staging = atoi(mali_env) > 0 || !strcmp(mali_env, "true");
       else V.mali_staging = (!V.placed && !V.fd_alias && (pdr0.driverID == VK_DRIVER_ID_ARM_PROPRIETARY || pdr0.driverID == VK_DRIVER_ID_MESA_PANVK));
-      if (V.mali_staging) VLOG("Mali shadow/staging buffer mode enabled (%s)", (mali_env && *mali_env) ? "DM_VK_MALI_STAGING=1" : pdr0.driverID == VK_DRIVER_ID_MESA_PANVK ? "fallback for PanVK without placed/fd_alias" : "default for ARM Mali");
+      if (V.mali_staging) VLOG("Mali shadow/staging buffer mode enabled (%s)", (mali_env && *mali_env) ? "DM_VK_MALI_STAGING=1" : pdr0.driverID == VK_DRIVER_ID_MESA_PANVK ? "fallback for PanVK without placed/fd_alias" : "default: ARM's driver ID, no placed maps");
       if (f2.features.robustBufferAccess) VLOG("Mali robustBufferAccess enabled (DM_VK_MALI_ROBUST_ACCESS=1)"); }
     V.astc_ldr = f2.features.textureCompressionASTC_LDR ? 1 : 0;
     V.astc_caps = 0;
@@ -524,7 +525,9 @@ static int init_once(void) {
     V.drv.vendor_id = V.props.vendorID; V.drv.device_id = V.props.deviceID;
     V.drv.driver_version = V.props.driverVersion; V.drv.api_version = V.props.apiVersion;
     V.drv.driver_id = (int)pdr.driverID;
-    V.drv.is_arm_prop = (pdr.driverID == VK_DRIVER_ID_ARM_PROPRIETARY);
+    V.drv.is_maleoon = (V.props.vendorID == 0x19E5);
+    V.scr_bda = V.bda && VKA_ENV("DM_VK_DEPTH16", V.drv.is_maleoon ? 2 : 0) > 0;
+    V.drv.is_arm_prop = (pdr.driverID == VK_DRIVER_ID_ARM_PROPRIETARY && !V.drv.is_maleoon);
     V.drv.is_panvk = (pdr.driverID == VK_DRIVER_ID_MESA_PANVK);
     V.drv.is_arm_gpu = (V.props.vendorID == 0x13B5 || V.props.vendorID == 0x13B6 || V.drv.is_arm_prop || V.drv.is_panvk || strstr(V.props.deviceName, "Mali") != NULL);
     snprintf(V.drv.driver_name, sizeof V.drv.driver_name, "%s", pdr.driverName);
@@ -617,6 +620,10 @@ static int init_once(void) {
     V.ub_align = lim->minUniformBufferOffsetAlignment ? lim->minUniformBufferOffsetAlignment : 256; V.sb_align = lim->minStorageBufferOffsetAlignment ? lim->minStorageBufferOffsetAlignment : 256;
     vka_tex_pfb_flags();   // texture pool reads decided (and their buffers made) here, before any module is made, so no module's hook makes them under a caller's lock
     V.ub_range = lim->maxUniformBufferRange; V.sb_range = lim->maxStorageBufferRange; V.max_vin_bindings = lim->maxVertexInputBindings;
+    // Maleoon fails pipelines whose vertex binding numbers have gaps ("Vertex buffer binding is not continuous", BOTWRecompAndroid #636); with 16 bindings or fewer the
+    // default attribute's binding would fall on stream 15. Only without vertex input dynamic state. DM_VK_VB_COMPACT=1 / 0 (restart) overrides
+    { uint32_t mb = V.props.limits.maxVertexInputBindings; V.vb_compact = !V.vin_dyn && VKA_ENV("DM_VK_VB_COMPACT", V.drv.is_maleoon || mb <= 16) != 0;
+      VLOG("vertex bindings: %u, %s", mb, V.vb_compact ? "numbered without gaps" : "by stream"); }
 
     VkMemoryPropertyFlags HV = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
     V.guest_type = vka_mem_type(~0u, HV | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, 0);
@@ -732,7 +739,7 @@ static int init_once(void) {
          (!V.mali_staging && VKA_ENV("DM_VK_B2T_MIRROR", 1)) ? 1 : 0,
          VKA_ENV("DM_VK_ENC", 1) ? 1 : 0, VKA_ENV("DM_VK_WORKER", 1) ? 1 : 0);
     if (V.drv.is_arm_gpu || V.mali_staging) {
-        const char *drv_kind = V.drv.is_panvk ? "panvk" : V.drv.is_arm_prop ? "arm-prop" : "other";
+        const char *drv_kind = V.drv.is_panvk ? "panvk" : V.drv.is_maleoon ? "maleoon" : V.drv.is_arm_prop ? "arm-prop" : "other";
         int has_hc = vka_mem_type(~0u, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, 0) != UINT32_MAX;
         // M10B-3: Capability-driven policy selection (0=Compatibility, 1=Balanced, 2=Performance)
         const char *pol_env = getenv("DM_VK_MALI_POLICY");
@@ -749,6 +756,8 @@ static int init_once(void) {
                 if (V.push_desc && has_hc && (V.drv.arm_major == 0 || V.drv.arm_major >= 48) && V.props.apiVersion >= VK_API_VERSION_1_3) V.mali_policy = 2;
                 else if (V.push_desc && V.props.apiVersion >= VK_API_VERSION_1_2) V.mali_policy = 1;
                 else V.mali_policy = 0;
+            } else if (V.drv.is_maleoon) {
+                V.mali_policy = V.push_desc ? 1 : 0;
             } else {
                 V.mali_policy = (V.push_desc && has_hc) ? 2 : 1;
             }
@@ -1161,11 +1170,10 @@ void vka_gate_stats(uint64_t *n_word, uint64_t *n_cpu, uint64_t *n_time, uint64_
 // out of order on Turnip since the gates came; a screenshot does not show it). vka_gate_pending: gates added and not yet opened. vka_gate_drain: waits until none is
 // pending, at most timeout_ns (a gate opens a millisecond or two after the frame before it ends: the game's CPU signals its event then); returns those still pending
 int vka_gate_pending(void) { return g_gate_up > 0 ? atomic_load(&g_gate_pend) : 0; }
-int vka_gate_drain(uint64_t timeout_ns) {
+int vka_gate_drain_until(uint64_t deadline_ns) {
     if (g_gate_up <= 0) return 0;
-    uint64_t t0 = now_ns();
     pthread_mutex_lock(&g_gmu);
-    while (g_gate_out < g_gate_in && now_ns() - t0 < timeout_ns) {   // (the gate thread looks every millisecond, nvnEventSignal at once)
+    while (g_gate_out < g_gate_in && now_ns() < deadline_ns) {   // (the gate thread looks every millisecond, nvnEventSignal at once)
         struct timespec dl; clock_gettime(CLOCK_REALTIME, &dl); dl.tv_nsec += 500000; if (dl.tv_nsec >= 1000000000) { dl.tv_sec++; dl.tv_nsec -= 1000000000; }
         pthread_cond_timedwait(&g_gidle, &g_gmu, &dl);
     }
@@ -1319,12 +1327,13 @@ static sblk *sblk_new(VkDeviceSize n) {
     sblk *b = calloc(1, sizeof *b); b->size = n;
     VkBufferCreateInfo bi = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = n, .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
                                                                          VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |   // expanded indices and instance tables   // PEANUTS: bounded draw ranges
-                                                                         VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT};   // indirect: the {count, 1, 1} copies of indirect mesh draws (vka_exec.c mdx_copy). PEANUTS: texel: the copy of a buffer texture (vka_draw.c tbuf_view)
+                                                                         VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT | (V.scr_bda ? VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT : 0)};   // indirect: the {count, 1, 1} copies of indirect mesh draws (vka_exec.c mdx_copy). PEANUTS: texel: the copy of a buffer texture (vka_draw.c tbuf_view)
     if (vk.vkCreateBuffer(V.dev, &bi, NULL, &b->buf)) { free(b); return NULL; }
     VkMemoryRequirements mr; vk.vkGetBufferMemoryRequirements(V.dev, b->buf, &mr);
     uint32_t t = vka_mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, 0);
     if (t == UINT32_MAX) t = vka_mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0);
-    VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = mr.size, .memoryTypeIndex = t};
+    VkMemoryAllocateFlagsInfo af = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT};
+    VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = V.scr_bda ? &af : NULL, .allocationSize = mr.size, .memoryTypeIndex = t};
     void *p = NULL;
     if (t == UINT32_MAX || vk.vkAllocateMemory(V.dev, &ai, NULL, &b->mem) || vk.vkBindBufferMemory(V.dev, b->buf, b->mem, 0) || vk.vkMapMemory(V.dev, b->mem, 0, VK_WHOLE_SIZE, 0, &p)) {
         VRED("scratch block of %llu bytes not allocated", (unsigned long long)n); if (b->mem) vk.vkFreeMemory(V.dev, b->mem, NULL); vk.vkDestroyBuffer(V.dev, b->buf, NULL); free(b); return NULL; }
@@ -1341,18 +1350,25 @@ void vka_mem_grew(uint64_t bytes) {
     VLOG("memory: placed pools %.0f MiB, images %.0f MiB (%d), sparse tile blocks %.0f MiB, scratch %.0f MiB (%u blocks): %.0f MiB", pl / 1048576.0, img / 1048576.0, ni, sp / 1048576.0,
          scr / 1048576.0, ns, (pl + img + sp + scr) / 1048576.0);
 }
-// Idle blocks (their value reached) larger than the standard 16 MiB, or beyond 64 MiB of idle blocks in all, are freed (under g_smu): at every miss and at every retire.
-// Kept, every block stayed for the process's life: Mario Kart World 1.8.0's boot uploads (levels of up to 144 MiB, each in a block of its size) left 1.4 GB of scratch
-// before its first frame, and the phone's low-memory killer stopped it
-static void sblk_trim(uint64_t done, uint64_t udone) {
-    VkDeviceSize idle = 0;
+// Idle blocks (their value reached) are freed (under g_smu), at every miss and every upload batch's retire: the ones larger than the standard 16 MiB, and the standard ones
+// beyond 64 MiB of them in all and beyond what the submissions needed at once in the last second or two (vka_sblk.h). take: the bytes of the block about to be handed out
+// to owner c. When no block was freed, Mario Kart World 1.8.0's boot uploads (levels of up to 144 MiB, each in a block of its size) left 1.4 GB of scratch before its first
+// frame, and the phone's low-memory killer stopped it
+static vka_sblk_need g_need;
+static void sblk_trim(uint64_t done, uint64_t udone, int c, VkDeviceSize take) {
+    VkDeviceSize used[2] = {0}, idle = 0, kept = 0;   // used: open, or the GPU is not past them, by owner; idle: the idle standard blocks not freed; kept: those that stay
+    used[c] = take;
+    for (int i = 0; i < 2; i++) for (const sblk *b = g_open[i]; b; b = b->next) used[i] += b->size;
+    for (const sblk *b = g_busy; b; b = b->next) if (!sblk_idle(b, done, udone)) used[b->up] += b->size; else if (b->size <= VKA_SBLK_STD) idle += b->size;
+    uint64_t need = vka_sblk_need_add(&g_need, used[0], now_ns());
     for (sblk **pp = &g_busy; *pp;) {
         sblk *b = *pp;
-        int id = sblk_idle(b, done, udone);
-        if (id && (b->size > (16u << 20) || idle + b->size > (64u << 20))) {
-            *pp = b->next; vk.vkUnmapMemory(V.dev, b->mem); vk.vkDestroyBuffer(V.dev, b->buf, NULL); vk.vkFreeMemory(V.dev, b->mem, NULL);
-            atomic_fetch_sub(&g_scratch_bytes, b->size); atomic_fetch_sub(&g_scratch_n, 1); free(b);
-        } else { if (id) idle += b->size; pp = &b->next; }
+        if (!sblk_idle(b, done, udone)) { pp = &b->next; continue; }
+        // (a block that stays is no upload batch's any more: vka_up_throttle counts those)
+        if (vka_sblk_keep(b->size, kept, used[0] + used[1] + idle, need)) { kept += b->size; b->up = 0; b->fence = 0; pp = &b->next; continue; }
+        if (b->size <= VKA_SBLK_STD) idle -= b->size;
+        *pp = b->next; vk.vkUnmapMemory(V.dev, b->mem); vk.vkDestroyBuffer(V.dev, b->buf, NULL); vk.vkFreeMemory(V.dev, b->mem, NULL);
+        atomic_fetch_sub(&g_scratch_bytes, b->size); atomic_fetch_sub(&g_scratch_n, 1); free(b);
     }
 }
 int vka_scratch(VkDeviceSize n, VkDeviceSize align, vka_span *out) {
@@ -1362,12 +1378,13 @@ int vka_scratch(VkDeviceSize n, VkDeviceSize align, vka_span *out) {
     sblk *b = g_open[c];
     VkDeviceSize o = b ? (b->used + align - 1) / align * align : 0;
     if (!b || o + n > b->size) {
-        // Best fit among the idle blocks (a 144 MiB block kept for a 1 KB request stays alive), then the idle ones beyond the budget freed
+        // Best fit among the idle blocks (a 144 MiB block kept for a 1 KB request stays alive), then the idle ones not needed freed
         uint64_t done = vka_done(), udone = up_done(); sblk **best = NULL;
         for (sblk **pp = &g_busy; *pp; pp = &(*pp)->next) if ((*pp)->size >= n && sblk_idle(*pp, done, udone) && (!best || (*pp)->size < (*best)->size)) best = pp;
         b = NULL; if (best) { b = *best; *best = b->next; }
-        sblk_trim(done, udone);
-        if (!b) b = sblk_new(n > (16u << 20) ? (n + 0xFFFF) & ~(VkDeviceSize)0xFFFF : 16u << 20);
+        VkDeviceSize size = b ? b->size : n > VKA_SBLK_STD ? (n + 0xFFFF) & ~(VkDeviceSize)0xFFFF : VKA_SBLK_STD;
+        sblk_trim(done, udone, c, size);
+        if (!b) b = sblk_new(size);
         if (!b) { pthread_mutex_unlock(&g_smu); return 0; }
         b->used = 0; b->up = c; b->next = g_open[c]; g_open[c] = b; o = 0;
     }
@@ -1379,7 +1396,7 @@ int vka_scratch(VkDeviceSize n, VkDeviceSize align, vka_span *out) {
 static void retire(int c, uint64_t value) {
     pthread_mutex_lock(&g_smu);
     while (g_open[c]) { sblk *b = g_open[c]; g_open[c] = b->next; b->fence = value; b->next = g_busy; g_busy = b; }
-    if (c) { g_ubytes = 0; sblk_trim(vka_done(), up_done()); }   // (the submission's blocks are trimmed at a miss only: a game that takes more than 16 MiB a frame would make and free them every frame)
+    if (c) { g_ubytes = 0; sblk_trim(vka_done(), up_done(), 1, 0); }   // (the submission's blocks: at the next miss, which every submission's first request is)
     pthread_mutex_unlock(&g_smu);
 }
 void vka_scratch_retire(uint64_t fence) { retire(0, fence); }

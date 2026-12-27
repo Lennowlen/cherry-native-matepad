@@ -98,7 +98,7 @@ void vka_guest_end_wsi(void) {
 enum { NFRAME = 3, MAXIMG = 8, PQ = 8, PRING = 512 };
 static ANativeWindow *g_win; static VkSurfaceKHR g_surf; static VkSwapchainKHR g_swap; static VkFormat g_swap_fmt; static VkExtent2D g_ext;
 static VkImage g_simg[MAXIMG]; static VkSemaphore g_sdone[MAXIMG]; static uint32_t g_nimg;
-static struct { VkCommandBuffer cb; VkFence fence; VkSemaphore acq; vka_img *held; int used; VkQueryPool sr_qp; int sr_has_ts; } g_fr[NFRAME];
+static struct { VkCommandBuffer cb; VkFence fence; VkSemaphore acq; vka_img *held; int submitted; VkQueryPool sr_qp; int sr_has_ts; } g_fr[NFRAME];
 static struct {
     PFN_vkCreateQueryPool q_create; PFN_vkDestroyQueryPool q_destroy;
     PFN_vkCmdResetQueryPool q_reset; PFN_vkCmdWriteTimestamp q_ts; PFN_vkGetQueryPoolResults q_res;
@@ -1123,7 +1123,7 @@ static int present_one(const pq_item *it) {
     }
     // The frame's last copy done, bounded: after a GPU hang (vka_dev.c) nothing more is presented
     VkResult rb_fw = VK_SUCCESS;   // PEANUTS: the wait's result is kept for the texture readback below (it was a variable of the loop)
-    for (; !vka_hung() && (rb_fw = vk.vkWaitForFences(V.dev, 1, &g_fr[k].fence, VK_TRUE, 100000000ull)) == VK_TIMEOUT;) {}
+    for (; g_fr[k].submitted && !vka_hung() && (rb_fw = vk.vkWaitForFences(V.dev, 1, &g_fr[k].fence, VK_TRUE, 100000000ull)) == VK_TIMEOUT;) {}
     if (vka_hung()) { VRED_ONCE("GPU hang: nothing more is presented"); vka_tex_drop(im); return 0; }
     if (g_fr[k].sr_has_ts && g_fr[k].sr_qp && g_sr_diag.q_res) {
         uint64_t ts[2] = {0, 0};
@@ -1137,7 +1137,10 @@ static int present_one(const pq_item *it) {
     // PEANUTS: texture readback for the companion runtime (vka_readback.inc): rb is 0 unless a companion's request is queued or its copy in flight, and then this
     // present hands over the copies that rode on frame k's fence (just waited for: rb_fw says how that ended), records the queued ones below and notes their fence
     int rb = atomic_load_explicit(&vka_rb_on, memory_order_relaxed);
-    if (rb) vka_rb_poll(g_fr[k].fence, rb_fw);
+    // A failed wait can leave the copy in flight. Keep the slot and its readback for the next wait unless the device is lost.
+    if (rb_fw == VK_ERROR_DEVICE_LOST) vka_device_lost("vkWaitForFences on a present");
+    if (rb && (rb_fw == VK_SUCCESS || rb_fw == VK_ERROR_DEVICE_LOST)) vka_rb_poll(g_fr[k].fence, rb_fw);
+    if (rb_fw != VK_SUCCESS) { vka_tex_drop(im); return 0; }
     if (g_fr[k].held) { vka_tex_drop(g_fr[k].held); g_fr[k].held = NULL; }
     if (g_fsr.mid[k] && !fsr_wanted()) fsr_free(k);   // FSR switched off live: frame k's fence is signalled, so its intermediate image is no longer read
     uint32_t idx; uint64_t t0 = now_ns();
@@ -1328,12 +1331,13 @@ static int present_one(const pq_item *it) {
     // No gate pending when the copy goes to the queue (vka_dev.c vka_gate_drain): on Turnip the driver would hold the copy back behind the gated work while Android
     // already shows the image. DM_VK_PRESENT_GATE_WAIT=<ms> (live; 30 on Turnip, 0 = off elsewhere): the longest wait, after which the present goes on as before
     uint64_t gw_ns = (uint64_t)(VKA_ENVF("DM_VK_PRESENT_GATE_WAIT", V.driver_id == VK_DRIVER_ID_MESA_TURNIP ? 30.0 : 0.0) * 1e6), gw_t0 = now_ns(); int gw_had = 0, gw_left = 0;
+    uint64_t gw_until = gw_t0 + gw_ns;   // The deadline can pass while dropping the queue lock.
     for (;;) {
         pthread_mutex_lock(&V.qmu);
         gw_left = vka_hung() ? 0 : vka_gate_pending();
-        if (!gw_left || !gw_ns || now_ns() - gw_t0 >= gw_ns) break;
+        if (!gw_left || !gw_ns || now_ns() >= gw_until) break;
         pthread_mutex_unlock(&V.qmu);   // (the replay's gated submission and its opening need no lock of ours, but its other submissions take this one)
-        gw_had = 1; vka_gate_drain(gw_ns - (now_ns() - gw_t0));
+        gw_had = 1; vka_gate_drain_until(gw_until);
     }
     { static uint64_t n, nw, nl, sum, mx; uint64_t w = gw_had ? now_ns() - gw_t0 : 0;   // (under the queue lock)
       n++; nw += gw_had; nl += gw_left > 0; sum += w; if (w > mx) mx = w;
@@ -1410,10 +1414,20 @@ static int present_one(const pq_item *it) {
     vka_qhold_add(0, th1 - th0); vka_qhold_add(1, now_ns() - th1);
     pthread_mutex_unlock(&V.qmu);
     g_fr[k].held = im;
+    g_fr[k].submitted = !r;   // a failed submission leaves the fence reset: nothing would ever signal it, and the wait for slot k would not end
     if (!r) vka_ctl_shot_done(g_fr[k].fence);
     if (rb) vka_rb_submitted(g_fr[k].fence, !r);   // PEANUTS: texture readback: the copies recorded above are done when this fence signals
     if (r == VK_ERROR_DEVICE_LOST || pr == VK_ERROR_DEVICE_LOST) vka_device_lost(r ? "the present's submission" : "vkQueuePresentKHR");
-    if (r) { static _Atomic int n; if (atomic_fetch_add(&n, 1) < 8) VRED("present submission %d", r); return 0; }
+    if (r) {
+        static _Atomic int n; if (atomic_fetch_add(&n, 1) < 8) VRED("present submission %d", r);
+        if (r == VK_ERROR_DEVICE_LOST) return 0;
+        // The acquired image was not presented and nothing waited on the acquire semaphore: a new swapchain at the next present gives the image back, a new semaphore
+        // replaces the signalled one
+        swap_destroy(0);
+        VkSemaphoreCreateInfo sci = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+        vk.vkDestroySemaphore(V.dev, g_fr[k].acq, NULL); vk.vkCreateSemaphore(V.dev, &sci, NULL, &g_fr[k].acq);
+        return 0;
+    }
     if (pr == VK_ERROR_OUT_OF_DATE_KHR) g_recreate = 1;
     else if (pr == VK_SUBOPTIMAL_KHR) suboptimal();
     else if (pr) { static _Atomic int n; if (atomic_fetch_add(&n, 1) < 8) VRED("vkQueuePresentKHR %d", pr); }

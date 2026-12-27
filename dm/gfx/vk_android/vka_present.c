@@ -8,6 +8,7 @@
 // 120 Hz one); the window also gets the game's frame rate (ANativeWindow_setFrameRate), so the system may run the panel at it. The same extension gives the presented times
 // hle_nvn.c's frame statistics read (mtl_presented_time)
 #if defined(__ANDROID__)
+#include "vka_fgpace.h"
 #include "vka.h"
 #include "vka_mlfg.h"
 #include <stdio.h>
@@ -66,11 +67,18 @@ void nxhost_set_window(ANativeWindow *w) {
 enum { NFRAME = 3, MAXIMG = 8, PQ = 8, PRING = 512 };
 static ANativeWindow *g_win; static VkSurfaceKHR g_surf; static VkSwapchainKHR g_swap; static VkFormat g_swap_fmt; static VkExtent2D g_ext;
 static VkImage g_simg[MAXIMG]; static VkSemaphore g_sdone[MAXIMG]; static uint32_t g_nimg;
-static struct { VkCommandBuffer cb; VkFence fence; VkSemaphore acq; vka_img *held; int used; } g_fr[NFRAME];
+static struct { VkCommandBuffer cb; VkFence fence; VkSemaphore acq; vka_img *held; int submitted; } g_fr[NFRAME];
 static VkCommandPool g_ppool; static unsigned g_fi;
 static uint64_t g_refresh_ns, g_last_desired, g_drawable_ns;
+static uint64_t g_vsync;   // a refresh of the panel, the latest an image was shown at (timing_poll)
+static fgpace g_fgpace = {.worst = -1e18, .since = 1 << 20};   // frame generation's timeline (present thread)
+static VkFence g_prev_copy;   // the fence of the copy presented last (a slot's: signalled or in use for NFRAME presents)
 static int g_recreate;
 static struct { uint64_t n; double t; } g_pres[PRING];
+// The picture being presented is stored bottom-up (NVN's lower-left window origin) or top-down. A guest Vulkan swapchain image (vka_present_guest) is always top-down. Present thread
+static int g_present_guest;
+static int present_ll(void) { return !g_present_guest && vka_origin_ll(); }
+int vka_present_origin_ll(void) { return present_ll(); }   // vka_ctl.c: the screenshot the present records
 static struct { uint64_t n, ns; } g_filled[PRING];   // when each ticket's frame had every submission handed to the queue (vka_present_fill), for the latency line (timing_poll)
 static VkSurfaceTransformFlagBitsKHR g_pre = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;   // the swapchain's preTransform
 static VkImageView g_sview[MAXIMG];   // the swapchain images as colour attachments (pre-rotation, FSR, the overlay)
@@ -245,7 +253,7 @@ static void rot_copy(VkCommandBuffer cb, unsigned k, uint32_t idx, vka_img *im, 
         }
         // texture (u, v) = (cx + ul cw, cy + vl ch) / size, vl turned over for a lower-left origin (stored bottom-up)
         float tw = (float)im->w, th = (float)im->h, su = cw / tw, sv = ch / th, ou = cx / tw, ov = cy / th;
-        if (vka_origin_ll()) { sv = -sv; ov = (cy + ch) / th; }
+        if (present_ll()) { sv = -sv; ov = (cy + ch) / th; }
         float pc[6] = {su * a, su * b, sv * c, sv * d, ou + su * e, ov + sv * f};
         VkRect2D sc = {{0, 0}, g_ext};
         rk.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_rot.pipe);
@@ -369,7 +377,7 @@ static int fsr_copy(VkCommandBuffer cb, unsigned k, uint32_t idx, vka_img *im, i
     vk.vkUpdateDescriptorSets(V.dev, 2, w, 0, NULL);
     float sx = (float)cw / dw, sy = (float)ch / dh, rw = 1.0f / im->w, rh = 1.0f / im->h;
     float easu[16] = {sx, sy, 0.5f * sx - 0.5f + cx, 0.5f * sy - 0.5f + cy, rw, rh, rw, -rh, -rw, 2 * rh, rw, 2 * rh, 0, 4 * rh, 0, 0};
-    if (vka_origin_ll()) { easu[1] = -sy; easu[3] = cy + ch - 0.5f * sy - 0.5f; }
+    if (present_ll()) { easu[1] = -sy; easu[3] = cy + ch - 0.5f * sy - 0.5f; }
     uint32_t pc[16];
     for (int i = 0; i < 16; i++) pc[i] = fsr_bits(easu[i]);
     // Sharpening off (DM_VK_FSR_SHARP below 0) and no turn: EASU draws straight into the letterbox of the swapchain image, no intermediate image and no RCAS pass. Its fragment
@@ -475,7 +483,7 @@ static int scale_copy(VkCommandBuffer cb, unsigned k, uint32_t idx, vka_img *im,
     }
     float tw = (float)im->w, th = (float)im->h;
     pc.uv[0] = (float)cw / dw / tw; pc.uv[1] = (float)ch / dh / th; pc.uv[2] = cx / tw; pc.uv[3] = cy / th;
-    if (vka_origin_ll()) { pc.uv[1] = -pc.uv[1]; pc.uv[3] = (cy + ch) / th; }   // stored bottom-up: the picture's rows read from the crop's bottom
+    if (present_ll()) { pc.uv[1] = -pc.uv[1]; pc.uv[3] = (cy + ch) / th; }   // stored bottom-up: the picture's rows read from the crop's bottom
     pc.tex[0] = 1.0f / tw; pc.tex[1] = 1.0f / th; pc.tex[2] = tw; pc.tex[3] = th;
     _Static_assert(sizeof pc == 16 * sizeof(uint32_t), "present_uv.h's P");
     VkRect2D sc = {{0, 0}, g_ext};
@@ -733,7 +741,7 @@ static int swap_create(void) {
     }
     g_refresh_ns = 0;
     if (V.display_timing && vk.vkGetRefreshCycleDurationGOOGLE) { VkRefreshCycleDurationGOOGLE rc; if (!vk.vkGetRefreshCycleDurationGOOGLE(V.dev, sw, &rc)) g_refresh_ns = rc.refreshDuration; }
-    g_last_desired = 0; g_recreate = 0;
+    g_last_desired = 0; g_recreate = 0; g_vsync = 0; fgpace_reset(&g_fgpace);
     g_refresh_n = 0;
     VLOGQ(present, "swapchain %ux%u, %u images, format %d, FIFO, transform %#x (surface %#x%s), refresh %.2f Hz%s", ext.width, ext.height, g_nimg, pick.format, pre, caps.currentTransform,
          rot_rotates(pre) ? ": pre-rotated" : rot_rotates(caps.currentTransform) ? ": the compositor rotates" : "", g_refresh_ns ? 1e9 / g_refresh_ns : 0.0,
@@ -763,7 +771,7 @@ static void window_take(void) {   // g_pmu held
 }
 
 // ---------- The present queue ----------
-typedef struct { tex_t t; double period; int crop[4], has_crop; uint64_t ticket, fence; vka_img *window, *src; double hold; int fit_w, fit_h, first; } pq_item;   // src, hold: a generated frame (vka_framegen.c); fit_w, fit_h: the size it is placed by (its game frame's crop), 0 = its own; first: a game frame's first image
+typedef struct { tex_t t; double period; int crop[4], has_crop; uint64_t ticket, fence; vka_img *window, *src; double hold; int fit_w, fit_h, first; int guest, second, timeline; double game; } pq_item;   // src, hold: a generated frame (vka_framegen.c); fit_w, fit_h: the size it is placed by (its game frame's crop), 0 = its own; first: a game frame's first image; second: the one after it; timeline: on frame generation's timeline (vka_fgpace.h), game: the game frame's seconds
 static pq_item g_pq[PQ];
 static uint64_t g_pq_in, g_pq_read, g_pq_done, g_pq_fill;   // tickets: reserved, taken by the present thread, shown; filled (a ticket is reserved by the game's present, filled when the replay reaches it: vka_worker.c)
 
@@ -772,7 +780,7 @@ static void timing_poll(void) {
     if (!V.display_timing || !g_swap || !vk.vkGetPastPresentationTimingGOOGLE) return;
     VkPastPresentationTimingGOOGLE pt[16]; uint32_t n = 16;
     if (vk.vkGetPastPresentationTimingGOOGLE(V.dev, g_swap, &n, pt) < 0) return;
-    for (uint32_t i = 0; i < n; i++) pres_note(pt[i].presentID, pt[i].actualPresentTime / 1e9);
+    for (uint32_t i = 0; i < n; i++) { pres_note(pt[i].presentID, pt[i].actualPresentTime / 1e9); if (pt[i].actualPresentTime > g_vsync) g_vsync = pt[i].actualPresentTime; }
     // Every 300 game frames: from the moment a frame's last submission was handed to the queue to its first refresh on screen (the host's share of the input latency)
     static double lat[300]; static int nl;
     for (uint32_t i = 0; i < n; i++) {
@@ -918,6 +926,7 @@ static void er_pace_sample(uint64_t end, uint64_t blocked) {
     er_pace.count = 0; er_pace.blocked = 0; er_pace.start = er_pace.lead ? 0 : end;
 }
 static int present_one(const pq_item *it, int generated) {
+    g_present_guest = it->guest;
     if (!g_surf || vka_hung()) return 0;
     int show = 0;
     { static int rw = -1; int w = rot_wanted(); if (rw >= 0 && w != rw) { VLOG("DM_VK_PRETRANSFORM=%d: new swapchain", w); g_recreate = 1; } rw = w; }
@@ -933,8 +942,11 @@ static int present_one(const pq_item *it, int generated) {
         vk.vkAllocateCommandBuffers(V.dev, &ai, &g_fr[k].cb); vk.vkCreateFence(V.dev, &fi, NULL, &g_fr[k].fence); vk.vkCreateSemaphore(V.dev, &sci, NULL, &g_fr[k].acq);
     }
     // The frame's last copy done, bounded: after a GPU hang (vka_dev.c) nothing more is presented
-    for (VkResult w; !vka_hung() && (w = vk.vkWaitForFences(V.dev, 1, &g_fr[k].fence, VK_TRUE, 100000000ull)) == VK_TIMEOUT;) {}
+    VkResult fw = VK_SUCCESS;
+    for (; g_fr[k].submitted && !vka_hung() && (fw = vk.vkWaitForFences(V.dev, 1, &g_fr[k].fence, VK_TRUE, 100000000ull)) == VK_TIMEOUT;) {}
     if (vka_hung()) { VRED_ONCE("GPU hang: nothing more is presented"); vka_tex_drop(im); return 0; }
+    if (fw == VK_ERROR_DEVICE_LOST) vka_device_lost("vkWaitForFences on a present");
+    if (fw != VK_SUCCESS) { vka_tex_drop(im); return 0; }   // the copy may still be in flight: the slot stays for the next wait
     if (g_fr[k].held) { vka_tex_drop(g_fr[k].held); g_fr[k].held = NULL; }
     if (g_fsr.mid[k] && !fsr_wanted()) fsr_free(k);   // FSR switched off live: frame k's fence is signalled, so its intermediate image is no longer read
     uint32_t idx; uint64_t t0 = now_ns();
@@ -1024,7 +1036,7 @@ static int present_one(const pq_item *it, int generated) {
     }
     if (blit > 0) {
         vka_barrier(cb);   // the replay's writes to the window texture (earlier submissions, in submission order)
-        int y0 = cy, y1 = cy + ch; if (vka_origin_ll()) { y0 = cy + ch; y1 = cy; }   // lower-left origin: the window texture is stored bottom-up
+        int y0 = cy, y1 = cy + ch; if (present_ll()) { y0 = cy + ch; y1 = cy; }   // lower-left origin: the window texture is stored bottom-up
         VkImageBlit b = {{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {{cx, y0, 0}, {cx + cw, y1, 1}}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {{dx, dy, 0}, {dx + dw, dy + dh, 1}}};
         vk.vkCmdBlitImage(cb, im->img, VK_IMAGE_LAYOUT_GENERAL, g_simg[idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &b,
                           (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) && !nearest_wanted() ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
@@ -1053,12 +1065,13 @@ static int present_one(const pq_item *it, int generated) {
     // 150 on Turnip with render conditions decided on the GPU (DM_VK_RC_GPU=1): at 30 the copy could go with a gated submission pending and Android showed a frame from
     // 4 frames back, which RC on made more frequent (Ocarina of Time, Castle Town, 2026-11-25)
     uint64_t gw_ns = (uint64_t)(present_gate_wait_ms() * 1e6), gw_t0 = now_ns(); int gw_had = 0, gw_left = 0;
+    uint64_t gw_until = gw_t0 + gw_ns;   // the deadline can pass while the queue lock is dropped
     for (;;) {
         pthread_mutex_lock(&V.qmu);
         gw_left = vka_hung() ? 0 : vka_gate_pending();
-        if (!gw_left || !gw_ns || now_ns() - gw_t0 >= gw_ns) break;
+        if (!gw_left || !gw_ns || now_ns() >= gw_until) break;
         pthread_mutex_unlock(&V.qmu);   // (the replay's gated submission and its opening need no lock of ours, but its other submissions take this one)
-        gw_had = 1; vka_gate_drain(gw_ns - (now_ns() - gw_t0));
+        gw_had = 1; vka_gate_drain_until(gw_until);
     }
     { static uint64_t n, nw, nl, sum, mx; uint64_t w = gw_had ? now_ns() - gw_t0 : 0;   // (under the queue lock)
       n++; nw += gw_had; nl += gw_left > 0; sum += w; if (w > mx) mx = w;
@@ -1111,8 +1124,11 @@ static int present_one(const pq_item *it, int generated) {
             // made the images, learned from the shown times, fed on itself: a late present thread learned a longer delay, 26 images a second or 180 ms on Orbitals)
             if (g_fg_on && it->first && g_last_desired && want > now + period && VKA_ENV("DM_LSFG_PACE_GAME", 1))
                 want = now + period > g_last_desired + g_refresh_ns ? now + period : g_last_desired + g_refresh_ns;
+            // On one timeline of the panel's refreshes instead (DM_LSFG_STEADY, live, off; vka_fgpace.h): the two above ask for a game frame's first image before the GPU has made it
+            if (g_fg_on && it->timeline) want = (uint64_t)fgpace_next(&g_fgpace, it->first, (double)period, it->game * 1e9, (double)now, (double)g_vsync, (double)g_refresh_ns);
             g_last_desired = want; want -= g_refresh_ns / 2;
         } else g_last_desired = 0;
+        if (!it->timeline) g_fgpace.t = 0;
         VkPresentTimeGOOGLE pt = {(uint32_t)it->ticket, want};
         VkPresentTimesInfoGOOGLE ptv = {VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE, .swapchainCount = 1, .pTimes = &pt};
         VkPresentInfoKHR pi = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .pNext = V.display_timing ? &ptv : NULL, .waitSemaphoreCount = 1, .pWaitSemaphores = &g_sdone[idx], .swapchainCount = 1, .pSwapchains = &g_swap, .pImageIndices = &idx};
@@ -1124,11 +1140,26 @@ static int present_one(const pq_item *it, int generated) {
     uint64_t tend = now_ns();
     vka_qhold_add(0, th1 - th0); vka_qhold_add(1, tend - th2);
     pthread_mutex_unlock(&V.qmu);
+    // Evenwake learns when a game frame's first image was done between the second's submission and its present, which needs its own Turnip patch (a present without the queue
+    // lock). Here it is learned right after that present, which on Android returns when the image queued before it is done: on any driver, and it moves the images from the next game frame on
+    if (!r && it->timeline && it->second && g_refresh_ns && g_prev_copy && !vka_hung() && vk.vkWaitForFences(V.dev, 1, &g_prev_copy, VK_TRUE, 50000000ull) == VK_SUCCESS)
+        fgpace_done(&g_fgpace, (double)now_ns(), (double)g_refresh_ns);
+    g_prev_copy = r ? VK_NULL_HANDLE : g_fr[k].fence;
     if (pr) memset(&er_pace, 0, sizeof er_pace); else if (adaptive && !shifted) er_pace_sample(tend, tend - th2);
     g_fr[k].held = im;
+    g_fr[k].submitted = !r;   // a failed submission leaves the fence reset: nothing would ever signal it, and the wait for slot k would not end
     if (!r) vka_ctl_shot_done(g_fr[k].fence);
     if (r == VK_ERROR_DEVICE_LOST || pr == VK_ERROR_DEVICE_LOST) vka_device_lost(r ? "the present's submission" : "vkQueuePresentKHR");
-    if (r) { static _Atomic int n; if (atomic_fetch_add(&n, 1) < 8) VRED("present submission %d", r); return 0; }
+    if (r) {
+        static _Atomic int n; if (atomic_fetch_add(&n, 1) < 8) VRED("present submission %d", r);
+        if (r == VK_ERROR_DEVICE_LOST) return 0;
+        // The acquired image was not presented and nothing waited on the acquire semaphore: a new swapchain at the next present gives the image back, a new semaphore
+        // replaces the signalled one
+        swap_destroy(0);
+        VkSemaphoreCreateInfo sci = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+        vk.vkDestroySemaphore(V.dev, g_fr[k].acq, NULL); vk.vkCreateSemaphore(V.dev, &sci, NULL, &g_fr[k].acq);
+        return 0;
+    }
     if (pr == VK_ERROR_OUT_OF_DATE_KHR) g_recreate = 1;
     else if (pr == VK_SUBOPTIMAL_KHR) suboptimal();
     else if (pr) { static _Atomic int n; if (atomic_fetch_add(&n, 1) < 8) VRED("vkQueuePresentKHR %d", pr); }
@@ -1186,20 +1217,21 @@ static void *present_main(void *arg) {
         double game_t = g_filled[it.ticket % PRING].n == it.ticket ? g_filled[it.ticket % PRING].ns / 1e9 : 0;
         vka_img *snapshot = NULL;
         if (vka_rs_on()) pthread_mutex_lock(&vka_rs_mu);   // PEANUTS (350): DM_RES_SCALE: frame generation reads the window texture's size and handle too (present_one)
-        int ng = g_surf ? vka_fg_frame(it.window, it.t.serial, it.has_crop ? it.crop : NULL, it.period, it.fence && present_order(it.fence) ? 0 : it.fence, (int)it.t.d.format, gen, &hold, &out_period, game_t, &snapshot) : 0;
+        int ng = g_surf && !it.guest ? vka_fg_frame(it.window, it.t.serial, it.has_crop ? it.crop : NULL, it.period, it.fence && present_order(it.fence) ? 0 : it.fence, (int)it.t.d.format, gen, &hold, &out_period, game_t, &snapshot) : 0;
         if (vka_rs_on()) pthread_mutex_unlock(&vka_rs_mu);   // PEANUTS (350)
         double game_period = it.period;
         g_fg_on = out_period > 0;
         if (out_period > 0) it.period = out_period;
         // The generated image is presented only after its source frame reaches the timeline.
         uint64_t gen_fence = ng && VKA_ENV("DM_LSFG_GEN_PREWAIT", 1) ? it.fence : 0;
-        for (int g = 0; g < ng; g++) { pq_item gi = it; gi.src = gen[g]; gi.fit_w = it.has_crop && it.crop[2] > 0 && it.crop[3] > 0 ? it.crop[2] : (int)it.t.d.width; gi.fit_h = it.has_crop && it.crop[2] > 0 && it.crop[3] > 0 ? it.crop[3] : (int)it.t.d.height; gi.has_crop = 0; gi.ticket = 0; gi.fence = gen_fence; gi.hold = hold; gi.first = !g; present_one(&gi, 1); }
+        int steady = ng > 0 && V.display_timing && VKA_ENV("DM_LSFG_STEADY", 0);
+        for (int g = 0; g < ng; g++) { pq_item gi = it; gi.src = gen[g]; gi.fit_w = it.has_crop && it.crop[2] > 0 && it.crop[3] > 0 ? it.crop[2] : (int)it.t.d.width; gi.fit_h = it.has_crop && it.crop[2] > 0 && it.crop[3] > 0 ? it.crop[3] : (int)it.t.d.height; gi.has_crop = 0; gi.ticket = 0; gi.fence = gen_fence; gi.hold = hold; gi.first = !g; gi.second = g == 1; gi.timeline = steady; gi.game = hold * (ng + 1); present_one(&gi, 1); }
         if (snapshot) {
             vka_tex_drop(it.window);
             it.window = snapshot;
             it.has_crop = 0;  // the input copy already applied the crop
         }
-        it.first = !ng;
+        it.first = !ng; it.second = ng == 1; it.timeline = steady; it.game = hold * (ng + 1);
         it.hold = ng ? hold : game_period;
         int shown = present_one(&it, 0);
         vka_tex_drop(it.window);   // each submitted reader now holds its own reference through its fence
@@ -1245,7 +1277,7 @@ void vka_present_fill(uint64_t tk, const tex_t *t, double period_s, const int cr
     // The last submission handed to the queue, not the last fence reserved: a submission another thread is still recording (its fence taken at the top of mtl_sub_commit) would
     // be queued after this copy, which then waits for it forever (a wait-before-signal on one queue). On the Adreno 840 phone that froze the queue while the first level loaded
     // (fence N+2 never reached at N, android-perf c1ff15fa, three runs), and the compositor waiting on the frame restarted the system server
-    it->ticket = tk; it->fence = vka_fence_queued(); it->src = NULL; it->hold = 0; it->fit_w = it->fit_h = 0;
+    it->ticket = tk; it->fence = vka_fence_queued(); it->src = NULL; it->hold = 0; it->fit_w = it->fit_h = 0; it->guest = 0;
     g_filled[tk % PRING].n = tk; g_filled[tk % PRING].ns = now_ns();
 #if VKA_MLFG
     vka_mlfg_present(window, t->serial, it->fence, g_filled[tk % PRING].ns);
@@ -1273,6 +1305,38 @@ void vka_present_settle(void) {
         uint64_t ns = (uint64_t)((ms + 50.0) * 1e6); struct timespec dl; clock_gettime(CLOCK_REALTIME, &dl);
         dl.tv_sec += (time_t)(ns / 1000000000u); dl.tv_nsec += (long)(ns % 1000000000u); if (dl.tv_nsec >= 1000000000) { dl.tv_sec++; dl.tv_nsec -= 1000000000; }
         while (g_thread_up && g_pq_done < g_pq_fill) if (pthread_cond_timedwait(&g_pcv, &g_pmu, &dl)) break;
+    }
+    pthread_mutex_unlock(&g_pmu);
+}
+// A guest Vulkan swapchain image (vka_guest.c vkQueuePresentKHR): shown as the window texture is, once the replay's timeline reaches fence (the submission that handed
+// the image over, already queued); crop as in vka_present_fill. The item holds a reference to the image until the present thread is done with it. Returns the ticket
+// (mtl_present_wait), on the game's thread. After Banana Native
+uint64_t vka_present_guest(vka_img *im, double period_s, const int crop[4], uint64_t fence) {
+    vka_layer_poll(); vka_perf_frame(period_s);
+    uint64_t tk = vka_present_reserve();
+    pthread_mutex_lock(&g_pmu);
+    if (!g_thread_up || tk <= g_pq_fill) { pthread_mutex_unlock(&g_pmu); return tk; }
+    pq_item *it = &g_pq[(tk - 1) % PQ];
+    memset(&it->t, 0, sizeof it->t); it->period = period_s; it->has_crop = crop != NULL; if (crop) memcpy(it->crop, crop, sizeof it->crop);
+    it->window = vka_tex_ref(im); it->ticket = tk; it->fence = fence; it->src = NULL; it->hold = 0; it->fit_w = it->fit_h = 0; it->guest = 1;
+    g_filled[tk % PRING].n = tk; g_filled[tk % PRING].ns = now_ns();
+    g_pq_fill = tk;
+    pthread_cond_broadcast(&g_pcv);
+    pthread_mutex_unlock(&g_pmu);
+    return tk;
+}
+// The guest swapchain's acquire waits to its own monotonic deadline while the present thread hands off the copy
+void mtl_present_wait_until(uint64_t tk, uint64_t deadline) {
+    pthread_mutex_lock(&g_pmu);
+    while (g_pq_done < tk && g_pq_released < tk && !vka_hung()) {
+        uint64_t now = now_ns();
+        if (now >= deadline) break;
+        uint64_t left = deadline - now;
+        if (left > 100000000ull) left = 100000000ull;
+        struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
+        uint64_t ns = (uint64_t)ts.tv_nsec + left;
+        ts.tv_sec += (time_t)(ns / 1000000000ull); ts.tv_nsec = (long)(ns % 1000000000ull);
+        pthread_cond_timedwait(&g_pcv, &g_pmu, &ts);
     }
     pthread_mutex_unlock(&g_pmu);
 }

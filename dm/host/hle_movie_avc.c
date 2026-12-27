@@ -106,7 +106,11 @@ static void each_nal(const uint8_t *p, size_t n, void (*fn)(void *, const uint8_
     }
 }
 static void ps_only(void *ctx, const uint8_t *nal, size_t n) { int t = nal[0] & 31; if (t == 7 || t == 8) keep_ps(ctx, nal, n); }
-void mavc_param_sets(mavc *a, const uint8_t *p, size_t n) { each_nal(p, n, ps_only, a); }
+void mavc_avcc(mavc *a, const uint8_t *p, size_t n);
+void mavc_param_sets(mavc *a, const uint8_t *p, size_t n) {
+    if (n >= 7 && p[0] == 1 && (p[4] & 0xfc) == 0xfc && (p[5] & 0xe0) == 0xe0) { mavc_avcc(a, p, n); return; }   // an avcC record (its reserved bits are ones), not NAL units
+    each_nal(p, n, ps_only, a);
+}
 // AVCDecoderConfigurationRecord: version, profile, compatibility, level, NAL length size - 1, SPS count (low 5 bits) and 16-bit-length SPS, PPS count and 16-bit-length PPS
 void mavc_avcc(mavc *a, const uint8_t *p, size_t n) {
     if (n < 7 || p[0] != 1) { if (!a->red++) LOG("[RED] movie: unrecognized avcC record (%zu bytes, version %d)", n, n ? p[0] : -1); return; }

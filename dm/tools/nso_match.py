@@ -15,6 +15,7 @@ and returns the site it checked (its own assumptions included) or raises MatchEr
 No fuzzy matching or guessed function boundaries; every locator finds exactly one place
 with its assumptions checked, or none.
 """
+import bisect
 import hashlib
 import json
 import struct
@@ -46,6 +47,30 @@ def _pc_relative(w):
     return _relative(w) or w & 0x1f000000 == 0x10000000 or w & 0x3b000000 == 0x18000000
 
 
+def locator_searches(module):
+    """Return a function bounds lookup and an aligned instruction search for this module's text."""
+    img, text_end = module.image, module.text_end
+    starts = sorted(module.functions)
+    ends = [module.functions[s] for s in starts]
+
+    def fn_of(addr):
+        i = bisect.bisect_right(starts, addr) - 1
+        if i >= 0 and starts[i] <= addr < ends[i]:
+            return starts[i], ends[i]
+        return None
+
+    def scan_words(pat_words):
+        pat = struct.pack('<' + 'I' * len(pat_words), *pat_words)
+        hits, pos = [], img.find(pat, 0, text_end)
+        while pos >= 0:
+            if pos % 4 == 0:
+                hits.append(pos)
+            pos = img.find(pat, pos + 1, text_end)
+        return hits
+
+    return fn_of, scan_words
+
+
 class Image:
     def __init__(self, image, text_end):
         from capstone import Cs, CS_ARCH_ARM64, CS_MODE_ARM
@@ -63,6 +88,15 @@ class Image:
                 raise MatchError(f'conflicting function boundaries at {start:#x}')
             self.functions[start] = end
         self.imports = None
+
+    @property
+    def text(self):
+        """Lazily cached read-only uint32 view of the module's executable text words."""
+        view = getattr(self, '_text', None)
+        if view is None:
+            view = memoryview(bytes(memoryview(self.image)[:min(self.text_end, len(self.image)) // 4 * 4])).cast('I')
+            self._text = view
+        return view
 
     def _body(self, start):
         if start in self.bodies: return self.bodies[start]
@@ -246,6 +280,12 @@ def validate_stub(rule):
     exactly one matches). Or anchored: {name, calls, find, stub, reviewed}, the one function that calls the imported symbol calls; find(fn) (a Function) returns what the stub
     needs (ctx.found) after checking its assumptions, or raises MatchError; reviewed lists what find returned on the builds checked by hand (the binding page and the tests run
     the stub with each)"""
+    if 'locate' in rule:   # located in the whole image: locate(module) returns (function start, found, {companion name: start}) or raises MatchError (from Banana)
+        required = {'name', 'build_id', 'locate', 'stub', 'reviewed', 'anchor', 'others'}
+        if set(rule) != required or not all(callable(rule[k]) for k in ('locate', 'stub')): raise ValueError('incomplete image locator or stub')
+        if not rule['reviewed'] or not rule['others'] or len(set(rule['others'])) != len(rule['others']): raise ValueError('expected reviewed sites and unique companion names')
+        if len(rule['build_id']) != 32 or any(c not in '0123456789abcdef' for c in rule['build_id']): raise ValueError('expected a registered main build ID')
+        return
     if 'calls' in rule:
         if set(rule) != {'name', 'calls', 'find', 'stub', 'reviewed'}: raise ValueError('an anchored frame-step rule needs name, calls, find, stub and reviewed, and nothing else')
         if not isinstance(rule['reviewed'], (list, tuple)) or not rule['reviewed']: raise ValueError('an anchored frame-step rule lists what find returned on the reviewed builds')
@@ -277,7 +317,11 @@ def locate_stub(image, text_end, rules, report=print):
     found, misses = [], []
     for i, rule in enumerate(rules, 1):
         try:
-            if 'calls' in rule:
+            if 'locate' in rule:
+                start, got, located = rule['locate'](module)
+                if set(located) != set(rule['others']) or any(at not in module.functions for at in (start, *located.values())): raise MatchError('incomplete image locator result')
+                found.append((i, rule, start, (got, located)))
+            elif 'calls' in rule:
                 callers = module.callers(rule['calls'])
                 if len(callers) != 1: raise MatchError(f'{len(callers)} functions call {rule["calls"]} (need exactly one)')
                 (start, calls), = callers.items()
@@ -290,6 +334,10 @@ def locate_stub(image, text_end, rules, report=print):
     (i, rule, start, got), = found
     report(f'frame step {name!r}: matched the function at {start:#x}' + (f' (the one that calls {rule["calls"]})' if 'calls' in rule else '')
            + (f' (implementation {i} of {len(rules)})' if len(rules) > 1 else ''))
+    if 'locate' in rule:
+        got, others = got
+        for label, at in others.items(): report(f'frame step {name!r}: {label} at {at:#x}')
+        return rule, start, others, got
     others = {}
     for label, fn in rule.get('others', {}).items():
         try:

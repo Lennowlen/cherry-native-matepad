@@ -173,8 +173,12 @@ final class GameDisplay {
             case "0100AD80208A8000":   // Demon Slayer 2: ClipDistance emulated (the stock driver's shader compiler crashes on it), writeback on (white flicker without)
                 out.addAll(java.util.Arrays.asList("DM_VK_MALI_CLIP_EMU=1 DM_VK_TBUF_GW=1 DM_VK_CLASSIC_RP=1".split(" ")));
                 break;
-            case "0100F7E00C70E000":   // Hogwarts Legacy: dynamic rendering (classic render passes off) and writeback on
-                out.addAll(java.util.Arrays.asList("DM_VK_CLASSIC_RP=0 DM_VK_TBUF_GW=1".split(" ")));
+            case "0100F7E00C70E000":   // Hogwarts Legacy (Community Preview 3.1): dynamic rendering (it crashes with classic render passes), writeback on, buffer textures refreshed on the GPU
+                out.addAll(java.util.Arrays.asList(("DM_VK_CLASSIC_RP=0 DM_VK_TBUF_GW=1 DM_VK_DISPATCH_ORDER=0 DM_VK_MALI_TBUF_GPU_SYNC=1 DM_VK_MALI_BC_DECODE=2 DM_VK_MALI_BC_ALIAS=1"
+                        + " DM_VK_MALI_CLIP_EMU=0").split(" ")));
+                break;
+            case "010035F022078000":   // DRAGON BALL: Sparking! ZERO (Community Preview 3.1): writeback on (black slab and skin without), BCn on the GPU (the CPU's decode waits for a readback)
+                out.addAll(java.util.Arrays.asList("DM_VK_TBUF_GW=1 DM_VK_MALI_BC_DECODE=1 DM_VK_MALI_BC_ALIAS=1 DM_VK_CLASSIC_RP=1 DM_VK_MALI_CLIP_EMU=0".split(" ")));
                 break;
             default: break;
         }

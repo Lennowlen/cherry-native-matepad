@@ -19,7 +19,7 @@ static vka_gkey effect_key(void) {
     k.att[0].srca = ONE; k.att[0].dsta = ONE_MINUS_SRC_ALPHA; k.att[0].opa = ADD; k.att[0].mask = 0xf;
     return k;
 }
-static const vklb_draw g_quiet = {0};   // no depth write, no stencil write, no discard, no memory write, no mesh
+static const vklb_draw g_quiet = {.depth_tested = 1};   // a depth test, no depth write, no stencil write, no discard, no memory write, no mesh
 
 static void test_blended_goes_late(void) {
     vka_gkey k = effect_key();
@@ -43,6 +43,8 @@ static void test_each_condition_sends_to_frame_path(void) {
     CHECK(!vklb_late_ok(&k, &d), "rasterizer discard waits");
     d = g_quiet; d.mem_writes = 1;
     CHECK(!vklb_late_ok(&k, &d), "a memory write waits");
+    d = g_quiet; d.depth_tested = 0;
+    CHECK(!vklb_late_ok(&k, &d), "a layer of a 2D picture (no depth test) waits: a game may copy the picture once");
     d = g_quiet; d.mesh = 1;
     CHECK(!vklb_late_ok(&k, &d), "a mesh pipeline waits");
     k.att[0].en = 0;

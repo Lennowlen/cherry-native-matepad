@@ -37,6 +37,7 @@ final class AboutData {
             {"Eden Duo", "The companions' runtime", "Its notice", "https://github.com/igawa6/eden-duo"},
             {"Asterwake", "The Switch 2 engine 1.0.13 and the code ported from it to the Switch 1 engine", "GPL-3.0", "https://github.com/Link-248/asterwake"},
             {"Frame generation", "From Eden and lsfg-vk", "GPL-3.0-or-later", null},
+            {"ZeroFG 1.3.0", "hy300leosquizz and the ZeroFG contributors", "Apache-2.0", "https://github.com/ZeroFGLabs/ZeroFG"},
             {"FidelityFX FSR 1", "The FSR upscaler", "MIT", null},
             {"Snapdragon GSR 2", "Qualcomm Game Super Resolution 2 passes", "BSD-3-Clause", null},
             {"libadrenotools", "Loads a custom GPU driver", "BSD-2", null},

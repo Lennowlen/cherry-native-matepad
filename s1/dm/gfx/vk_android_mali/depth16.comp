@@ -1,0 +1,23 @@
+#version 450
+// 16-bit depth texels in the guest's layout to and from the 32-bit texels of the image that stands in for them (vka_depth16.c). Buffer addresses, no descriptors: Maleoon has no push descriptors
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Words { uint w[]; };
+// half: the 16-bit side (off: its first texel, in texels from the address), wide: the 32-bit side. row, slice: texels. mode bit 0: from the image, bit 1: float
+layout(push_constant) uniform P { uvec2 half_at; uvec2 wide_at; uint off, hrow, hslice, wrow, wslice, w, h, mode; } p;
+void main() {
+    uvec3 c = gl_GlobalInvocationID;
+    if (c.x >= p.w || c.y >= p.h) return;
+    uint i = p.off + c.z * p.hslice + c.y * p.hrow + c.x, o = c.z * p.wslice + c.y * p.wrow + c.x, s = (i & 1u) * 16u;
+    Words H = Words(p.half_at), W = Words(p.wide_at);
+    if ((p.mode & 1u) == 0u) {
+        uint v = H.w[i >> 1] >> s & 0xffffu;
+        W.w[o] = (p.mode & 2u) != 0u ? floatBitsToUint(float(v) / 65535.0) : v * 256u + (v + 128u) / 257u;
+    } else {
+        uint d = W.w[o], v;
+        if ((p.mode & 2u) != 0u) v = uint(clamp(uintBitsToFloat(d), 0.0, 1.0) * 65535.0 + 0.5);
+        else { d &= 0xffffffu; v = (d - (d >> 16) + 128u) >> 8; }
+        atomicAnd(H.w[i >> 1], ~(0xffffu << s)); atomicOr(H.w[i >> 1], v << s);   // the word's other half may be another invocation's
+    }
+}

@@ -126,6 +126,7 @@ typedef struct {
     int dyn_rp;      // dynamicRendering (Vulkan 1.3 / KHR_dynamic_rendering)
     int minmax;      // samplerFilterMinmax (Vulkan 1.2): NVN's min / max sampler reduction (vka_tex.c sampler_of)
     int draw_count;                                 // drawIndirectCount (Vulkan 1.2): an indirect-count multi-draw's count read by the GPU (vka_draw.c vka_mdi_gpu)
+    int scr_bda, vb_compact;   // scratch blocks have device addresses (vka_depth16.c); vertex bindings numbered without gaps (vka_draw.c vin_build)
     int push_desc, vin_dyn, null_desc, idx8, divisor, logic_op, dual_src, geom, tess, depth_clamp, fill_lines, depth_bias_clamp, multi_vp, a2c;
     int vin_scaled_cvt;   // PEANUTS: integers read as float (NVN *_UI2F / *_I2F) fetched as integers and converted in the vertex shader, not through USCALED / SSCALED (DM_VK_VIN_SCALED_CVT)
     int vstores, fstores;   // vertexPipelineStoresAndAtomics, fragmentStoresAndAtomics: texture-use feedback of the pool (vka_tex.c "Texture pool reads") writes from those stages
@@ -154,7 +155,7 @@ typedef struct {
     struct {
         uint32_t vendor_id, device_id, driver_version, api_version;
         int driver_id;
-        int is_arm_gpu, is_arm_prop, is_panvk;
+        int is_arm_gpu, is_arm_prop, is_panvk, is_maleoon;   // is_maleoon: Huawei's own GPU (vendor 0x19E5), whose driver answers with ARM's driver ID: never is_arm_*
         int arm_major, arm_minor;
         char driver_name[256], driver_info[256];
     } drv;
@@ -203,7 +204,7 @@ void vka_gate_cpu_wait(uint64_t fence);
 int vka_gate_banned(const volatile uint32_t *w);
 void vka_gate_host_stall(int on);   // 1 / 0 around the host's own long work on the present path (the game's thread waits behind it): the gates' time stands still
 void vka_gate_stats(uint64_t *n_word, uint64_t *n_cpu, uint64_t *n_time, uint64_t *wait_ns);   // cumulative: opened by their word, by a CPU wait, by their time; time armed
-int vka_gate_pending(void); int vka_gate_drain(uint64_t timeout_ns);   // gates not yet opened; wait until none is (the present on a driver that holds submissions back behind a gate: vka_dev.c)
+int vka_gate_pending(void); int vka_gate_drain_until(uint64_t deadline_ns);   // gates not yet opened; wait until none is (the present on a driver that holds submissions back behind a gate: vka_dev.c)
 void vka_device_lost(const char *what);   // a call returned VK_ERROR_DEVICE_LOST: the GPU hang is declared now (vka_dev.c)
 VkResult vka_host_signal(VkSemaphore s, uint64_t v);   // the host's own signal of a timeline value (a failed submission's), in step with host-signalled timelines (vka_dev.c)
 
@@ -331,6 +332,12 @@ uint32_t vka_exec_discard_mask(const p_set_rt *rt, int has_rt, uint32_t w, uint3
 void vka_mali_sync_reset(void);
 uint32_t vka_mali_iv_gen(void);
 void vka_mali_sync_invalidate_range(uint64_t addr, uint64_t size);                             // invalidate Mali shadow sync cache
+static inline VkDeviceSize vka_mali_bc_scratch_align(void) {
+    VkDeviceSize sb = V.sb_align ? V.sb_align : 256;
+    if (!V.mali_staging && V.driver_id != VK_DRIVER_ID_ARM_PROPRIETARY) return sb;
+    int force256 = (VKA_ENV("DM_VK_MALI_BC_DECODE", 0) == 3) || VKA_ENV("DM_VK_MALI_SCRATCH_ALIGN_256", 1);
+    return (force256 && sb < 256) ? 256 : sb;
+}
 
 // ---------- Textures (vka_tex.c) ----------
 typedef struct {
@@ -340,6 +347,8 @@ typedef struct {
     uint8_t srgb;          // stored as UNORM, cleared with an sRGB-encoded colour
     uint8_t bpb, bw, bh;
 } vka_fmt;
+// A 16-bit depth texture kept as a D24 or D32F image (vka_depth16.c): bpb stays the guest's 2 bytes, the image's texels are 4
+static inline int vka_d16_wide(const vka_fmt *f) { return f->kind == 3 && f->bpb == 2 && f->vk != VK_FORMAT_D16_UNORM; }
 int vka_fmt_of(int nvn_format, vka_fmt *f);         // 0 = no Vulkan format (logged once per format)
 // An image's memory (vka_imgmem.c): space in a shared block (blk, at off, units of 256 bytes) or a dedicated allocation (blk NULL, off 0); size = its memory requirements' size
 // z: zero-shared memory (vka_imem_bind_zero; dm is the shared allocation, freed with its last image)
@@ -374,6 +383,7 @@ typedef struct vka_img {
     uint8_t mali_astc_out;   // M9C-D: transcoded to ASTC 4x4 LDR when DM_VK_MALI_TEX_OUTPUT=1
     uint8_t gl_ahb;          // PEANUTS: the image of a GL texture's AHardwareBuffer, imported (vka_tex.c img_create_gl, vka_gl.c): GL draws its content
     uint64_t last_frame;
+    int idl;                 // evicted with others: the chain of its texture IDs, -1 = none yet; 0 outside that (vka_tex.c vka_ids_collect)
     uint64_t linger;         // PEANUTS: the frame a GPU-drawn image's last texture object was finalized in, kept for one of the same storage and shape (vka_tex.c linger_*); 0 = not lingering
     uint64_t pool_frame;     // the last prune that found a live texture pool slot naming it (vka_tex_prune_locked): shaders may read it through the pool, so it is in use
     uint64_t last_fence;
@@ -438,7 +448,7 @@ typedef struct vka_img {
 } vka_img;
 // The image family and texel buffer switches (DM_VK_IMG_FAMILY, DM_VK_TBUF_STATIC) leave these as they were: the sizes and the offset below are
 // the ones before them on 64-bit Android (arm64-v8a). A change of either struct for another reason updates the numbers
-_Static_assert(sizeof(void *) != 8 || (sizeof(vka_imem) == 40 && sizeof(vka_img) == 792 && __builtin_offsetof(vka_img, gl_ahb) == 270), "vka_imem / vka_img layout");   // Mali: 270 (its mali_bc_dec / mali_astc_out bytes come before gl_ahb)
+_Static_assert(sizeof(void *) != 8 || (sizeof(vka_imem) == 40 && sizeof(vka_img) == 800 && __builtin_offsetof(vka_img, gl_ahb) == 270), "vka_imem / vka_img layout");   // Mali: 270 (its mali_bc_dec / mali_astc_out bytes come before gl_ahb)
 // PEANUTS begin: resolution scale (DM_RES_SCALE, restart only): vka_resscale.h the arithmetic, vka_resscale.inc (in vka_tex.c) the images and what the rest is for
 #include "vka_resscale.h"
 #include "vka_imgdecl.h"   // PEANUTS: the formats its shader images declare (vka_shader.c, vka_draw.c)
@@ -776,8 +786,8 @@ VkPipeline vka_gfx_pipeline_now(vka_shader *const sh[VKA_NSTAGE], int why, long 
 VkPipeline vka_cs_pipeline(vka_shader *cs, const vka_layout *lay);
 int vka_pso_last_pending(void);   // PEANUTS: the frame path's last lookup returned no pipeline because a background thread is to make it (DM_VK_PSO_ASYNC), not a refusal
 int vka_pso_waiting(void);        // PEANUTS: pipelines the asynchronous threads have queued or are making
-VkPipeline vka_cs_pipeline_frame(vka_shader *cs, const vka_layout *lay);   // a dispatch's: VK_NULL_HANDLE while the asynchronous threads make it (DM_VK_CS_ASYNC), the dispatch then skipped
-VkPipeline vka_cs_pipeline_img(vka_shader *cs, const vka_layout *lay, uint64_t umask, uint64_t smask, uint64_t fmask, uint64_t h4mask, uint64_t h2mask);   // with vka_shader_img_module's module; VK_NULL_HANDLE = none (then the base one)   // PEANUTS: fmask / h4mask / h2mask (vka_spv_img_floatize)
+VkPipeline vka_cs_pipeline_frame(vka_shader *cs, const vka_layout *lay, int may_skip);   // may_skip permits VK_NULL_HANDLE while a background thread builds the pipeline (DM_VK_CS_ASYNC)
+VkPipeline vka_cs_pipeline_img(vka_shader *cs, const vka_layout *lay, int may_skip, uint64_t umask, uint64_t smask, uint64_t fmask, uint64_t h4mask, uint64_t h2mask);   // with vka_shader_img_module's module; VK_NULL_HANDLE = none (then the base one)   // fmask / h4mask / h2mask (vka_spv_img_floatize)
 void vka_pso_save(int force);         // the VkPipelineCache and the prewarm list to the app's files (DM_TEMP): due DM_VK_PCACHE_SAVE_S after the last save, on the saver thread; force 1 = now, on the caller's; 2 = after a slow pipeline (due 3 s after the last save)
 void vka_pso_waits(uint64_t *save_ns, uint64_t *pw_wait_ns);   // cumulative: time saving the cache (saver thread), the frame path's waits for a prewarm thread making the same pipeline
 double vka_gpu_span_ms(uint64_t f);   // frame f's submissions from first part's start to last part's end (vka_exec.c); -1 = not in yet
@@ -935,6 +945,10 @@ int vka_is_ndve_key(uint64_t k);
 
 // ---------- Present (vka_present.c) ----------
 int vka_origin_ll(void);
+// Buffer <-> image copies (the image in GENERAL) that convert the texels of a 16-bit depth texture kept wider; every other image: the plain Vulkan copy
+int vka_d16_ready(void);
+void vka_b2i(VkCommandBuffer cb, VkBuffer buf, vka_img *im, uint32_t n, const VkBufferImageCopy *r);
+void vka_i2b(VkCommandBuffer cb, vka_img *im, VkBuffer buf, uint32_t n, const VkBufferImageCopy *r);
 int vka_present_origin_ll(void);   // PEANUTS: the presented window's origin (vka_exec.c)
 int vka_queue_origin_ll(void);   // the submitting queue's raster origin (nvnQueueBuilder flags): the winding flips with it
 int vka_depth_zero(void);        // nvnDeviceSetDepthMode NEAR_IS_ZERO (else GL's near = -w)

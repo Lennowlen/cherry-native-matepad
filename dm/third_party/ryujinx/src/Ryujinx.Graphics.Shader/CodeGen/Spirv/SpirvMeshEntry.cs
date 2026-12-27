@@ -168,7 +168,13 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
             int vertexSlots = mesh.Planes.Length, primSlots = mesh.PrimitivePlanes.Length;
             int copyBytes = 4 * (mesh.MaxVertices * vertexSlots + mesh.MaxPrimitives * primSlots);
             int payloadBytes = mesh.PayloadMemoryId >= 0 ? 4 * mesh.PayloadWords : 0;
-            bool copied = mesh.IsMesh && context.HasMeshPlaneStore && SharedBytes(context) + copyBytes + payloadBytes <= MeshSharedBudget;
+            bool copied = mesh.IsMesh && (context.HasMeshPlaneStore || context.HasMeshPlaneLoad) && SharedBytes(context) + copyBytes + payloadBytes <= MeshSharedBudget;
+            if (mesh.IsMesh && context.HasMeshPlaneLoad && !copied)
+            {
+                // The outputs cannot be read (VUID-StandaloneSpirv-MeshEXT-07107), so without the copy there is nothing to read back from
+                throw new NotSupportedException($"mesh program reads its planes back, and the plane copy ({copyBytes} bytes) does not fit its workgroup memory ({MeshSharedBudget} bytes with its own {SharedBytes(context)} and its payload's {payloadBytes})");
+            }
+
             SpvInstruction vertexCopy = null, primCopy = null;
             if (copied && vertexSlots != 0)
             {
@@ -528,6 +534,37 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
                 }
 
                 context.Return();
+                context.FunctionEnd();
+            }
+
+            // The plane loads: the word of the plane copy that a store to the same word wrote (the same index arithmetic as ToCopy above), 0 for a word outside
+            // the vertex and per-primitive chunks. Without branches: an element out of range reads element 0 and is then replaced by 0
+            if (mesh.IsMesh && context.HasMeshPlaneLoad)
+            {
+                SpvInstruction load = context.MeshPlaneLoad;
+                context.Name(load, "mesh_plane_load");
+                context.AddFunction(load);
+                SpvInstruction word = context.FunctionParameter(tU32);
+                context.AddLabel(context.Label());
+
+                SpvInstruction FromCopy(SpvInstruction w, int chunkWords, int count, int slots, SpvInstruction copy)
+                {
+                    if (copy == null || chunkWords == 0)
+                    {
+                        return U(0);
+                    }
+
+                    SpvInstruction rem = context.UMod(tU32, w, U((uint)chunkWords));
+                    SpvInstruction index = context.IAdd(tU32, context.IMul(tU32, context.UDiv(tU32, w, U((uint)chunkWords)), U(32)), context.BitwiseAnd(tU32, rem, U(31)));
+                    SpvInstruction inRange = context.ULessThan(tBool, index, U((uint)count));
+                    SpvInstruction slot = context.IAdd(tU32, context.IMul(tU32, context.Select(tU32, inRange, index, U(0)), U((uint)slots)), context.ShiftRightLogical(tU32, rem, U(5)));
+                    return context.Select(tU32, inRange, context.Load(tU32, context.AccessChain(pWg, copy, slot)), U(0));
+                }
+
+                SpvInstruction isVertex = context.ULessThan(tBool, word, U((uint)mesh.PrimitiveBaseWord));
+                SpvInstruction vertexWord = FromCopy(word, mesh.VertexChunkWords, mesh.MaxVertices, vertexSlots, vertexCopy);
+                SpvInstruction primWord = FromCopy(context.ISub(tU32, word, U((uint)mesh.PrimitiveBaseWord)), mesh.PrimitiveChunkWords, mesh.MaxPrimitives, primSlots, primCopy);
+                context.ReturnValue(context.Select(tU32, isVertex, vertexWord, primWord));
                 context.FunctionEnd();
             }
 

@@ -910,7 +910,41 @@ def write_library(results):
 GATHER_BIAS = 8
 
 
-ANSWERS = {'subgroup_size': VK['SUBGROUP_SIZE'], 'ssbo_align': VK['SSBO_ALIGN'], 'gs_passthrough': False, 'shared_max': VK['SHARED_MAX'], 'gather_bias': GATHER_BIAS}
+def device_ssbo_align():
+    """The storage buffer alignment to build for: DMSH_VK_SSBO_ALIGN of dmsh_abi_vk.h, or what this phone's Vulkan driver asks for when that is more (the Maleoon 920: 256; the
+    host refuses a library built for less, and nothing is drawn). Asked of libvulkan.so on Android only: another machine builds for the default. The environment's
+    DMSH_VK_SSBO_ALIGN wins, and holds the answer for the worker processes. A driver that answers with the default or less leaves every module as it was"""
+    base = VK['SSBO_ALIGN']
+    if (e := os.environ.get('DMSH_VK_SSBO_ALIGN', '')).isdigit(): n = int(e)
+    else:
+        n = 0
+        if os.path.exists('/system/build.prop'):
+            try: n = _driver_ssbo_align()
+            except (OSError, AttributeError, ValueError) as x: print(f'storage buffer alignment of the device not known ({x}): {base}', flush=True)
+        os.environ['DMSH_VK_SSBO_ALIGN'] = str(max(n, base))
+    return n if n > base and n <= 256 and n & (n - 1) == 0 else base   # 256: the most Vulkan lets a device ask for
+
+
+def _driver_ssbo_align():
+    """The largest minStorageBufferOffsetAlignment of the Vulkan devices (0: none)"""
+    import ctypes as C
+    vk = C.CDLL('libvulkan.so'); inst = C.c_void_p(); n = C.c_uint32(0); worst = 0
+    for f in ('vkCreateInstance', 'vkEnumeratePhysicalDevices'): getattr(vk, f).restype = C.c_int32
+    class CreateInfo(C.Structure):   # VkInstanceCreateInfo
+        _fields_ = [('sType', C.c_uint32), ('pNext', C.c_void_p), ('flags', C.c_uint32), ('app', C.c_void_p), ('nl', C.c_uint32), ('layers', C.c_void_p), ('ne', C.c_uint32), ('exts', C.c_void_p)]
+    if r := vk.vkCreateInstance(C.byref(CreateInfo(sType=1)), None, C.byref(inst)): raise ValueError(f'vkCreateInstance {r}')
+    try:
+        if vk.vkEnumeratePhysicalDevices(inst, C.byref(n), None) or not n.value: return 0
+        devs = (C.c_void_p * n.value)()
+        if vk.vkEnumeratePhysicalDevices(inst, C.byref(n), devs) < 0: return 0
+        for d in devs[:n.value]:
+            props = (C.c_uint64 * 256)()   # VkPhysicalDeviceProperties is 824 bytes; limits.minStorageBufferOffsetAlignment is at 624
+            vk.vkGetPhysicalDeviceProperties(C.c_void_p(d), props); worst = max(worst, props[624 // 8])
+    finally: vk.vkDestroyInstance(inst, None)
+    return worst
+
+
+ANSWERS = {'subgroup_size': VK['SUBGROUP_SIZE'], 'ssbo_align': device_ssbo_align(), 'gs_passthrough': False, 'shared_max': VK['SHARED_MAX'], 'gather_bias': GATHER_BIAS}
 # PEANUTS: both packers pass only absences validated against the split. Workers inherit the same file.
 absent = set()
 if absent_file := os.environ.get('DMSH_VK_ABSENT_FILE'):
@@ -945,7 +979,7 @@ def result_file(path):
         h = json.loads(j)
         if 12 + n + sum(m[2] for m in h['modules']) != size: return None, True
     except (OSError, ValueError, KeyError, TypeError, IndexError): return None, False
-    return (h if (h.get('vk'), h.get('inputs'), h.get('raw'), h.get('val'), h.get('key')) == (TOOLS, INPUTS, RAW, VAL_ID, os.path.basename(path)[:-2]) else None), False
+    return (h if (h.get('vk'), h.get('inputs'), h.get('raw'), h.get('val'), h.get('key'), h.get('sa', VK['SSBO_ALIGN'])) == (TOOLS, INPUTS, RAW, VAL_ID, os.path.basename(path)[:-2], ANSWERS['ssbo_align']) else None), False
 
 
 def result_head(path):
@@ -962,6 +996,7 @@ def write_result(key, st, err, r, ps_in, sync=True):
     h = {'vk': TOOLS, 'inputs': INPUTS, 'raw': RAW, 'val': VAL_ID, 'key': key, 'stage': STAGE_OF[key], 'st': st, 'err': err, 'ps_inputs': sorted(ps_in) if ps_in is not None else None,
          'refl': refl, 'modules': [[variant, size, len(stored), codec] for variant, size, stored, codec, _ in modules]}
     if refl and refl.get('reused'): h['reused'] = refl['reused']
+    if ANSWERS['ssbo_align'] != VK['SSBO_ALIGN']: h['sa'] = ANSWERS['ssbo_align']
     j = json.dumps(h, separators=(',', ':')).encode()
     tmp = result_path(key) + f'.{os.getpid()}.tmp'
     with open(tmp, 'wb') as f:
@@ -1231,6 +1266,7 @@ MANIFEST_PATH = str(GAME.table(delta.MANIFEST))
 
 def load_manifest():
     """(the profile's manifest when it is of this version, game and inputs, else None; why not)"""
+    if ANSWERS['ssbo_align'] != VK['SSBO_ALIGN']: return None, f'{MANIFEST_PATH} is of storage buffers at {VK["SSBO_ALIGN"]}, this device needs {ANSWERS["ssbo_align"]}'
     try: m = delta.parse_manifest(open(MANIFEST_PATH).read())
     except FileNotFoundError: return None, f'no {MANIFEST_PATH}'
     except (OSError, ValueError) as e: return None, f'{MANIFEST_PATH}: {e}'
@@ -1256,6 +1292,7 @@ def older_libraries():
         try: L = delta.Library(f)
         except (OSError, ValueError, struct.error) as e: print(f'delta: {f} skipped: {e}', flush=True); continue
         if L.game != GAME.id: L.close(); continue
+        if L.sa != ANSWERS['ssbo_align']: print(f'delta: {f} skipped: built for storage buffers at {L.sa}, this device needs {ANSWERS["ssbo_align"]}', flush=True); L.close(); continue
         libs.append(L)
     return sorted(libs, key=lambda L: -os.stat(L.path).st_mtime)
 

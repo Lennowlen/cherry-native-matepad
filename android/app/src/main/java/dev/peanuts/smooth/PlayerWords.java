@@ -46,11 +46,16 @@ public final class PlayerWords {
         if (status == null) return null;
         int sp = status.indexOf(' ');
         String code = sp > 0 ? status.substring(0, sp) : status, why = sp > 0 ? status.substring(sp + 1).trim() : "";
-        if (why.equals("generating")) return "Now: adding frames.";
+        if (why.startsWith("generating")) return "Now: adding frames.";
         if (why.equals("on, waiting for a steady frame rate")) return "Now: waiting for a steady frame rate.";
         Matcher hz = HZ.matcher(why);
         if (hz.find()) return "Now: paused. At " + hz.group(1) + " Hz the screen has no room for extra frames.";
         if (why.equals("off")) return "Now: off.";
+        // DM_FG_BACKEND=auto (an env.txt line) with neither generator able to run: "lsfg: <why>; zerofg: <why>". ZeroFG was the last one tried: its reason is the one to say
+        int zf = why.startsWith("lsfg: ") ? why.indexOf("; zerofg: ") : -1;
+        if (zf > 0) { String z = frameGen("-1 " + why.substring(zf + "; zerofg: ".length())); return z != null ? z : "Now: could not start. Share log has the details."; }
+        if (why.startsWith("DM_FG_BACKEND=") && why.endsWith("not in this build")) return "Now: not in this version of the app.";
+        if (why.startsWith("LSFG is not in this GPU")) return "Now: LSFG does not run on this phone's GPU. Pick ZeroFG.";
         if (why.startsWith("no Lossless.dll")) return "Now: needs your Lossless.dll. Pick it in Settings › Graphics › Frame generation.";
         if (why.startsWith("the GPU lacks")) return "Now: this phone's GPU cannot run it.";
         if (why.startsWith("the frame generation chain could not be made")) return "Now: could not start. Share log has the details.";

@@ -39,7 +39,7 @@ enum { BLK_SHIFT = 10, BLK = 1 << BLK_SHIFT, NBLK = 256, MAX_RANGE = BLK * NBLK 
 // it was in no pool) could not see a write made in between: the old pool's pages were made writable when it was destroyed, and the game wrote the next pool's data into them
 // without a fault. A stamp older than born therefore counts as written (nvn_dirty_since_span, nvn_dirty_bounds_since). Atomic: a reader through a kept handle may read it while
 // the slot is registered again; it then sees either value, and the next check, after the release store of live, sees the new one
-typedef struct { uintptr_t base, end, mem; _Atomic uint8_t *state; _Atomic uint64_t *gen; uint8_t *ever; size_t cap; _Atomic int live, red; _Atomic uint64_t born; } range_t;   // red: a write protection in it failed (logged once)
+typedef struct { uintptr_t base, end, mem; _Atomic uint8_t *state; _Atomic uint64_t *gen; uint8_t *ever; _Atomic uint64_t *heat; size_t cap; _Atomic int live, red; _Atomic uint64_t born; } range_t;   // red: a write protection in it failed (logged once)
 static _Atomic(range_t *) g_blk[NBLK];
 static inline range_t *rg(int i) { return &atomic_load_explicit(&g_blk[i >> BLK_SHIFT], memory_order_acquire)[i & (BLK - 1)]; }
 static _Atomic int g_nr;
@@ -220,6 +220,38 @@ static void release_pages(range_t *r, uintptr_t p, uintptr_t q, _Atomic uint64_t
         if (i <= q && st == PG_BUSY) release_page(r, i, count);   // another thread is changing it: wait, then unprotect it if it ended up protected
     }
 }
+// Host writes that keep releasing the same block. Once protection works in blocks, a host write (or a GPU write marked on the pages behind a sparse pool, vka_tex.c
+// sp_gpu_landed) stamped its whole block, so the textures beside it uploaded again and were protected again, and the next write released them again: The Witcher 3 went from
+// about 4 released pages a frame to 52,000 and from 19 to 125 ms of recording a frame the moment blocks started, for the rest of the session (2026-12-25). So a 64 KiB cell
+// where the widening released pages the write does not touch HOT_N times within HOT_MS is hot: a write ending in it releases its own pages only on that side. The pages beside
+// it stay protected and keep their generation, so nothing is missed. The cost is a few more map splits per cell, so at most HOT_MAX cells, and none count once the maps
+// budget (vka_mapbudget.h) asks for blocks over HOT_BLOCK. DM_DIRTY_HOT=0: every host write releases whole blocks, as before
+enum { HOT_SHIFT = 16, HOT_N = 8, HOT_MS = 1000, HOT_MAX = 2048, HOT_BLOCK = 256 << 10 };
+#define HOT_ON (1ull << 63)   // a cell: hot, else the window's start in ms << 8 | releases in it
+static int g_hot_on = 1; static _Atomic int g_nhot;
+int nvn_dirty_hot_cells(void) { return atomic_load(&g_nhot); }
+static int hot_cell(range_t *r, uintptr_t page, uintptr_t p, uintptr_t q) {   // the end page of a write, and the pages beside the write its block would release too (p..q)
+    _Atomic uint64_t *c = &r->heat[((r->base + (page << g_shift)) >> HOT_SHIFT) - (r->base >> HOT_SHIFT)];
+    uint64_t v = atomic_load_explicit(c, memory_order_relaxed);
+    if (v & HOT_ON) return 1;
+    uintptr_t i = p; while (i <= q && atomic_load(&r->state[i]) != PG_PROT) i++;
+    if (i > q) return 0;   // nothing beside it is protected: the widening costs nothing
+    uint64_t now = plat_abs_time() * g_tb.numer / g_tb.denom / 1000000ull;
+    uint64_t nv = (v & 0xff) && now - (v >> 8) < HOT_MS ? v + 1 : now << 8 | 1;
+    if ((nv & 0xff) >= HOT_N) {
+        if (atomic_load(&g_nhot) >= HOT_MAX) return 0;
+        nv = HOT_ON;
+    }
+    if (atomic_compare_exchange_strong(c, &v, nv) && nv == HOT_ON) atomic_fetch_add(&g_nhot, 1);
+    return nv == HOT_ON;
+}
+static void host_bounds(range_t *r, uintptr_t *p, uintptr_t *q) {   // block_bounds for a host write, less the sides whose cell is hot
+    uintptr_t p0 = *p, q0 = *q;
+    block_bounds(r, p, q);
+    if (!g_hot_on || g_bmask >= HOT_BLOCK) return;
+    if (*p < p0 && hot_cell(r, p0, *p, p0 - 1)) *p = p0;
+    if (*q > q0 && hot_cell(r, q0, q0 + 1, *q)) *q = q0;
+}
 static void prep_write(void *addr, size_t len) {
     uintptr_t a = (uintptr_t)addr, e = a + len; int n = atomic_load(&g_nr);
     if (!len) return;
@@ -228,7 +260,7 @@ static void prep_write(void *addr, size_t len) {
         if (!live_at(i) || e <= r->base || a >= r->end) continue;
         uintptr_t lo = a > r->base ? a : r->base, hi = e < r->end ? e : r->end;
         uintptr_t p = (lo - r->base) >> g_shift, q = (hi - 1 - r->base) >> g_shift;
-        if (g_bmask) block_bounds(r, &p, &q);
+        if (g_bmask) host_bounds(r, &p, &q);
         release_pages(r, p, q, &g_preps);
     }
 }
@@ -265,6 +297,7 @@ static void dirty_env(void) {
     e = getenv("DM_DIRTY_BLOCK_AT"); g_block_at = e ? strtoull(e, NULL, 0) : 8192;
     if (!g_block_at) g_bmask = g_bwant;
     e = getenv("DM_DIRTY_FAULT_RUN_KB"); { size_t kb2 = e ? strtoul(e, NULL, 0) : 1024; g_frun = (kb2 << 10) >> g_shift; }
+    e = getenv("DM_DIRTY_HOT"); g_hot_on = !e || atoi(e);
 }
 void nvn_dirty_add_range(const void *mem, size_t size) {
     static pthread_once_t env_once = PTHREAD_ONCE_INIT;
@@ -298,15 +331,17 @@ void nvn_dirty_add_range(const void *mem, size_t size) {
     _Atomic uint8_t *state = r->state;
     _Atomic uint64_t *gen = r->gen;
     uint8_t *ever = r->ever;
+    _Atomic uint64_t *heat = r->heat; size_t nh = ((np << g_shift) >> HOT_SHIFT) + 2;   // (cells by address: a partial one at each end)
     if (r->cap < np) {
-        state = calloc(np, 1); gen = calloc(np, sizeof *gen); ever = calloc(np, 1);
-        if (!state || !gen || !ever) die("dirty-page table allocation failed (%zu pages)", np);
+        state = calloc(np, 1); gen = calloc(np, sizeof *gen); ever = calloc(np, 1); heat = calloc(nh, sizeof *heat);
+        if (!state || !gen || !ever || !heat) die("dirty-page table allocation failed (%zu pages)", np);
         // The old array is not freed: the signal handler may still have a very brief stale reader; leak = 9 bytes per page.
         r->cap = np;
     } else {
         memset((void *)state, 0, np); memset((void *)gen, 0, np * sizeof *gen); memset(ever, 0, np);
+        for (size_t i = 0; i < nh; i++) if (atomic_exchange(&heat[i], 0) & HOT_ON) atomic_fetch_sub(&g_nhot, 1);
     }
-    r->base = base; r->end = end; r->mem = (uintptr_t)mem; r->state = state; r->gen = gen; r->ever = ever; atomic_store(&r->red, 0);
+    r->base = base; r->end = end; r->mem = (uintptr_t)mem; r->state = state; r->gen = gen; r->ever = ever; r->heat = heat; atomic_store(&r->red, 0);
     atomic_store_explicit(&r->born, atomic_fetch_add(&g_now, 1) + 1, memory_order_relaxed); atomic_fetch_add(&g_now, 1);   // published by the release store of live below; stamps taken from now on are past it
     if (slot == n) atomic_store(&g_nr, n + 1);
     atomic_store_explicit(&r->live, 1, memory_order_release);
@@ -318,7 +353,8 @@ void nvn_dirty_remove_range(const void *mem) {
     pthread_mutex_lock(&g_slot_mu);
     range_t *r = NULL; int n = atomic_load(&g_nr);
     for (int i = 0; i < n && !r; i++) if (live_at(i) && rg(i)->mem == (uintptr_t)mem) r = rg(i);   // Match by the pool's exact start: an adjacent pool sharing a page may have the same rounded base
-    if (r) { atomic_fetch_add(&g_range_epoch, 1); prep_write((void *)r->base, r->end - r->base); atomic_store_explicit(&r->live, 0, memory_order_release); atomic_fetch_sub(&g_live, 1); atomic_fetch_add(&g_range_epoch, 1); }
+    if (r) { atomic_fetch_add(&g_range_epoch, 1); prep_write((void *)r->base, r->end - r->base); atomic_store_explicit(&r->live, 0, memory_order_release); for (uintptr_t i = 0, k = ((r->end - r->base) >> HOT_SHIFT) + 2; i < k; i++) if (atomic_exchange(&r->heat[i], 0) & HOT_ON) atomic_fetch_sub(&g_nhot, 1);
+        atomic_fetch_sub(&g_live, 1); atomic_fetch_add(&g_range_epoch, 1); }
     pthread_mutex_unlock(&g_slot_mu);
 }
 int nvn_dirty_tracked(const void *addr, size_t len) {
@@ -348,7 +384,7 @@ void nvn_dirty_protect(const void *addr, size_t len) {
     for (uintptr_t i = p; i <= q + 1; i++) {
         uint8_t st = PG_NONE;
         int took = i <= q && atomic_compare_exchange_strong(&r->state[i], &st, PG_BUSY);
-        if (took && !r->ever[i]) { r->ever[i] = 1; if (!fresh) { fresh = 1; if (++g_ever == g_block_at && g_bwant && g_bmask != g_bwant) { g_bmask = g_bwant; LOGQ(mem, "dirty-page tracking: %llu regions protected so far, from now on in blocks of %zu KiB", (unsigned long long)g_ever, (size_t)((g_bwant + 1) >> 10)); } } }
+        if (took && !r->ever[i]) { r->ever[i] = 1; if (!fresh) { fresh = 1; if (++g_ever == g_block_at && g_bwant && g_bmask != g_bwant) { g_bmask = g_bwant; LOG("dirty-page tracking: %llu regions protected so far, from now on in blocks of %zu KiB", (unsigned long long)g_ever, (size_t)((g_bwant + 1) >> 10)); } } }
         else fresh = 0;
         if (took && !open) { run = i; open = 1; }
         if (!took && open) {
@@ -397,7 +433,7 @@ size_t nvn_dirty_block_at_least(size_t bytes) {
     size_t cur = g_bmask ? (size_t)g_bmask + 1 : 0;
     if (g_pg && bytes > cur && bytes > g_pg && !(bytes & (bytes - 1))) {
         g_bwant = bytes - 1; atomic_store(&g_bmask, (uintptr_t)(bytes - 1)); cur = bytes;
-        LOGQ(mem, "dirty-page tracking: in blocks of %zu KiB from now on (%llu regions protected so far)", bytes >> 10, (unsigned long long)g_ever);
+        LOG("dirty-page tracking: in blocks of %zu KiB from now on (%llu regions protected so far)", bytes >> 10, (unsigned long long)g_ever);
     }
     pthread_mutex_unlock(&g_slot_mu);
     return cur;

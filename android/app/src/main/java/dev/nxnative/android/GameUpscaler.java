@@ -67,7 +67,9 @@ final class GameUpscaler {
     }
     static boolean ownDlssSharp(Context c, String titleId) { return Prefs.of(c).contains(Prefs.gameKey("dlss_sharp", titleId)); }
     /** The index into DlssTune.SHARPS */
-    static int dlssSharp(Context c, String titleId) { return DlssTune.clamp(Prefs.of(c).getInt(Prefs.gameKey("dlss_sharp", titleId), DlssTune.SHARP_DEFAULT), DlssTune.SHARPS.length, DlssTune.SHARP_DEFAULT); }
+    static int dlssSharp(Context c, String titleId) { return DlssTune.clamp(Prefs.of(c).getInt(Prefs.gameKey("dlss_sharp", titleId), dlssSharpDefault(titleId)), DlssTune.SHARPS.length, dlssSharpDefault(titleId)); }
+    /** The sharpness of a game without its own: none for The Witcher 3, whose thin plants shimmer more with it when the camera turns */
+    static int dlssSharpDefault(String titleId) { return WitcherSettings.on(titleId) ? 0 : DlssTune.SHARP_DEFAULT; }
     static void dlssSharp(Context c, String titleId, Integer v) {
         if (v == null) Prefs.of(c).edit().remove(Prefs.gameKey("dlss_sharp", titleId)).commit(); else Prefs.of(c).edit().putInt(Prefs.gameKey("dlss_sharp", titleId), v).commit();
         push(c, titleId);

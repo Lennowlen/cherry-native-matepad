@@ -141,6 +141,9 @@ fs_nan_zero	5ad65c0eefd09c7f
 fs_nan_zero	04574e4e5bcc2948
 pool_skip_retired	on
 tex_release	2
+# Leaves, flowers, signs and Link's hair are cut out in the depth prepass only; the colour pass tests depth EQUAL against it. Drawn as LEQUAL (DM_VK_DEPTH_EQ_RELAX's default
+# since 350) the cut parts were filled: leaf cards as rectangles. Seen in Kokiri Forest on an Adreno 830 with 0, 1 and 0 set live in one view
+depth_eq_relax	0
 gpu_timestamps	segment
 draw_barriers	game
 # As Tears of the Kingdom: the terrain's height, blend and hole maps are written by the CPU into textures after they are created. Without these keys they stay zero: holes in the ground and the wrong materials
@@ -252,6 +255,13 @@ option	DM_VK_PSO_SLOTS	One background compile at a time	Pipelines compile one at
 option	DM_VK_RC_GPU	GPU occlusion culling	The GPU skips hidden draws itself: Castle Town 21.8-22.2 fps against 19.4-19.5 (Turnip)	restart
 option	DM_MEM_KEEP_MB	Limit background read-ahead	Limits file-backed pool read-ahead to 8 MiB/s for steadier frame timing (Turnip)	restart value=8
 option	DM_VK_UNPLACE_ASYNC	Release memory pools in background	Returns freed graphics memory on a worker to reduce hitches (Turnip)	restart
+# Less detail for speed, from Evenwake (Royal-Leiru, GPL-3.0; its measurements are on an AYN Thor, README.md "Options from Evenwake"). Off unless the player turns them on
+option	DM_OOT_SHADOW_CASCADES	Two shadow layers	Draws the moving shadows in two layers instead of three. Shadows near Link are coarser.	live	value=2
+option	DM_OOT_TURF_DENSITY	Thinner grass	Draws half of the grass blades. Lawns look thinner up close.	restart	value=50
+option	DM_OOT_FOLIAGE_AUTO	Plants follow the load	With a frame limit: plants end nearer only while a view would miss it and reach further where the graphics chip has room.	live
+option	DM_OOT_CUBE_EVERY	Slower reflections	Renews the surroundings that shiny things reflect every fourth turn.	live	value=4
+option	DM_VK_TS_GAIN	Resolution for 30 fps	With a 30 fps limit: the game's own dynamic resolution aims at 30 fps instead of 60, sharper where the graphics chip has room.	live	value=53
+option	DM_LSFG_STEADY	Even frame generation	Frame generation spaces its pictures evenly on the screen's refreshes. Experimental.	live
 # Any driver on this GPU: each option's own measurement is in its description above (AYN Thor; README.md "Asterwake on Adreno 740")
 display_mode	handheld	0	2	1280x720
 display_mode	dock	1	2	1920x1080

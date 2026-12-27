@@ -4,7 +4,6 @@ import android.content.Context;
 import android.content.SharedPreferences;
 import android.net.Uri;
 import android.view.View;
-import android.widget.CheckBox;
 import android.widget.LinearLayout;
 import android.widget.RadioButton;
 import android.widget.RadioGroup;
@@ -19,9 +18,10 @@ import java.io.OutputStream;
 import java.util.List;
 
 /**
- * Lossless Scaling frame generation (LSFG): the user's own Lossless.dll and the settings. The DLL is never part of the APK: the launcher looks for it in a few known places on
+ * Frame generation: the generator (Off, ZeroFG built in, or LSFG with the user's own Lossless.dll: FrameGenChoice), the DLL and the settings. The DLL is never part of the APK: the launcher looks for it in a few known places on
  * the phone's storage (it has All files access), takes the first it finds, and keeps a copy in the app's private files; the user can also pick it by hand. The host reads
- * the copy (DM_LSFG_DLL) and the settings (DM_LSFG*), and takes changes made while the game runs through Native.frameGenSet.
+ * the copy (DM_LSFG_DLL), the generator (DM_LSFG, DM_FG_BACKEND) and the settings (DM_LSFG_*), and takes changes made while the game runs through
+ * Native.frameGenBackendSet and Native.frameGenSet.
  */
 final class Lsfg {
     private Lsfg() {}
@@ -53,15 +53,34 @@ final class Lsfg {
 
     static File privateCopy(Context c) { return new File(c.getFilesDir(), "lsfg/Lossless.dll"); }
 
-    private static SharedPreferences prefs(Context c) { return Prefs.of(c); }
-    // The settings: the main screen's defaults (Settings › Frame generation: "lsfg", "lsfg_mult", ...), then each game's own value of each (Game settings › Frame
+    private static boolean migrated;   // (this process moved the older switch, or found nothing to move)
+    /** The older on / off switch ("lsfg", "lsfg@<title ID>") moved to the choice, once (FrameGenChoice.migrate): on with a Lossless.dll is LSFG, on without one ZeroFG */
+    private static synchronized void migrate(Context c) {
+        if (migrated) return;
+        migrated = true;
+        SharedPreferences p = Prefs.of(c);
+        java.util.Map<String, ?> all = p.getAll();
+        List<String> old = FrameGenChoice.oldKeys(all);
+        if (old.isEmpty()) return;
+        SharedPreferences.Editor e = p.edit();
+        for (java.util.Map.Entry<String, Integer> m : FrameGenChoice.migrate(all, find(c) != null, BuildConfig.NX_ZEROFG).entrySet()) e.putInt(m.getKey(), m.getValue());
+        for (String k : old) e.remove(k);
+        e.commit();
+    }
+    private static SharedPreferences prefs(Context c) { migrate(c); return Prefs.of(c); }
+    // The settings: the main screen's defaults (Settings › Frame generation: "fg_choice", "lsfg_mult", ...), then each game's own value of each (Game settings › Frame
     // generation, the in-game panel: "<key>@<title ID>"). A game without its own value takes the default; titleId null reads and writes the defaults
-    static final String[] KEYS = {"lsfg", "lsfg_mult", "lsfg_target", "lsfg_flow", "lsfg_quality"};
+    static final String[] KEYS = {FrameGenChoice.KEY, "lsfg_mult", "lsfg_target", "lsfg_flow", "lsfg_quality"};
     private static String key(String k, String titleId) { return OwnSetting.key(k, titleId); }
+    /** The generator in use (FrameGenChoice: OFF, ZEROFG, LSFG): the game's own, else the main screen's */
+    static int generator(Context c, String titleId) { return FrameGenChoice.valid(num(c, FrameGenChoice.KEY, titleId, FrameGenChoice.OFF), BuildConfig.NX_ZEROFG); }
+    /** LSFG chosen and no Lossless.dll found: the rows say so, and the host reports it (never ZeroFG in its place) */
+    static boolean needsDll(Context c, String titleId) { return generator(c, titleId) == FrameGenChoice.LSFG && find(c) == null; }
+    private static String word(int v) { return v == FrameGenChoice.ZEROFG ? Tx.s(R.string.fg_zerofg) : v == FrameGenChoice.LSFG ? Tx.s(R.string.fg_lsfg) : Tx.s(R.string.game_off); }
     private static boolean bool(Context c, String k, String titleId, boolean d) { return OwnSetting.bool(Prefs.store(prefs(c)), k, titleId, d); }
     private static int num(Context c, String k, String titleId, int d) { return OwnSetting.num(Prefs.store(prefs(c)), k, titleId, d); }
     static boolean on(Context c) { return on(c, null); }
-    static boolean on(Context c, String titleId) { return bool(c, "lsfg", titleId, false); }
+    static boolean on(Context c, String titleId) { return generator(c, titleId) != FrameGenChoice.OFF; }
     /** The multiplier and target in use: the saved choice, or the nearest one the screen can show (the saved one stays, for a faster refresh setting later) */
     static int multiplier(Context c) { return multiplier(c, null); }
     static int multiplier(Context c, String titleId) { return PanelRates.clamp(num(c, "lsfg_mult", titleId, 2), multipliers(c)); }
@@ -78,11 +97,12 @@ final class Lsfg {
     static boolean own(Context c, String titleId) { return OwnSetting.own(Prefs.store(prefs(c)), KEYS, titleId); }
     /** The game follows the main screen's frame generation again (every one of its settings) */
     static void ownClear(Context c, String titleId) { Prefs.remove(prefs(c), OwnSetting.ownKeys(KEYS, titleId)); }
-    /** A row's value: Off, or On with the multiplier (or the target rate) */
+    /** A row's value: Off, the generator with the multiplier (or the target rate), or LSFG without its Lossless.dll */
     static String label(Context c, String titleId) {
-        if (!on(c, titleId)) return Tx.s(R.string.game_off);
-        int t = target(c, titleId);
-        return t > 0 ? Tx.s(R.string.game_lsfg_on_target, t) : Tx.s(R.string.home_on_multiplier, multiplier(c, titleId));
+        int v = generator(c, titleId), t = target(c, titleId);
+        if (v == FrameGenChoice.OFF) return Tx.s(R.string.game_off);
+        if (needsDll(c, titleId)) return FrameGenChoice.name(v) + Tx.s(R.string.home_lossless_dll_missing);
+        return FrameGenChoice.name(v) + " · " + (t > 0 ? t + " fps" : multiplier(c, titleId) + "x");
     }
 
     /** Where the DLL in use came from (for the main screen and the log) */
@@ -146,7 +166,8 @@ final class Lsfg {
     static void env(Context c, List<String> env, String titleId) {
         File dll = find(c);
         if (dll != null) env.add("DM_LSFG_DLL=" + dll.getPath());
-        env.add("DM_LSFG=" + (on(c, titleId) ? 1 : 0));
+        env.addAll(FrameGenChoice.env(generator(c, titleId)));   // DM_LSFG and, when on, DM_FG_BACKEND
+        sent = FrameGenChoice.backend(generator(c, titleId));
         env.add("DM_LSFG_MULT=" + multiplier(c, titleId));
         env.add("DM_LSFG_TARGET=" + target(c, titleId));
         env.add("DM_LSFG_FLOW=" + flow(c, titleId));
@@ -175,23 +196,34 @@ final class Lsfg {
      */
     static TextView rows(Context c, LinearLayout box, String status, Runnable apply, String titleId) {
         TextView head = new TextView(c);
-        head.setText(Tx.s(R.string.game_frame_generation_lossless_scaling_yo));
+        head.setText(Tx.s(R.string.settings_frame_generation));
         head.setPadding(0, 24, 0, 0);
         box.addView(head);
         if (!BuildConfig.NX_LSFG) { TextView t = new TextView(c); t.setText(Tx.s(R.string.game_not_in_this_build_built)); box.addView(t); return null; }
-        // The options only where they apply: everything below the switch only with frame generation on; the frames per game frame only with a fixed rate (with a
+        // The options only where they apply: everything below the choice only with a generator chosen, the motion estimation and the shader set only for LSFG; the frames per game frame only with a fixed rate (with a
         // target the multiplier follows the target)
-        LinearLayout opts = new LinearLayout(c), fixed = new LinearLayout(c);
-        opts.setOrientation(LinearLayout.VERTICAL); fixed.setOrientation(LinearLayout.VERTICAL);
-        Runnable vis = () -> { opts.setVisibility(on(c, titleId) ? View.VISIBLE : View.GONE); fixed.setVisibility(target(c, titleId) == 0 ? View.VISIBLE : View.GONE); };
-        CheckBox on = new CheckBox(c);
-        on.setText(Tx.s(R.string.game_frame_generation_lsfg));
-        on.setChecked(on(c, titleId));
-        on.setOnCheckedChangeListener((b, v) -> { prefs(c).edit().putBoolean(key("lsfg", titleId), v).commit(); vis.run(); apply.run(); });
-        box.addView(on);
-        if (titleId != null) { TextView own = new TextView(c); own.setText(dev.nxnative.android.Tx.s(dev.nxnative.android.R.string.ui349_on_or_off_is_kept_for_this_game_the_othe)); own.setTextSize(12); box.addView(own); }
+        LinearLayout opts = new LinearLayout(c), fixed = new LinearLayout(c), lsfgOnly = new LinearLayout(c);
+        opts.setOrientation(LinearLayout.VERTICAL); fixed.setOrientation(LinearLayout.VERTICAL); lsfgOnly.setOrientation(LinearLayout.VERTICAL);
         TextView st = new TextView(c);
-        st.setText(status);
+        Runnable vis = () -> {
+            opts.setVisibility(on(c, titleId) ? View.VISIBLE : View.GONE);
+            fixed.setVisibility(target(c, titleId) == 0 ? View.VISIBLE : View.GONE);
+            lsfgOnly.setVisibility(generator(c, titleId) == FrameGenChoice.LSFG ? View.VISIBLE : View.GONE);
+            st.setText(status != null ? status : need(c, titleId));
+        };
+        int[] gens = FrameGenChoice.offered(BuildConfig.NX_ZEROFG);   // a list as the Upscaler's, applied at once
+        RadioGroup pick = new RadioGroup(c);
+        for (int i = 0; i < gens.length; i++) {
+            RadioButton b = new RadioButton(c); b.setText(word(gens[i])); b.setId(3400 + i); pick.addView(b);
+            if (gens[i] == generator(c, titleId)) b.setChecked(true);
+        }
+        pick.setOnCheckedChangeListener((gr, id) -> {
+            if (id < 3400) return;
+            prefs(c).edit().putInt(key(FrameGenChoice.KEY, titleId), gens[id - 3400]).commit(); vis.run(); apply.run();
+            if (c instanceof MainActivity && needsDll(c, titleId)) ((MainActivity) c).pickLosslessDll();   // LSFG needs the player's own DLL: the picker at once, never ZeroFG instead
+        });
+        box.addView(pick);
+        if (titleId != null) { TextView own = new TextView(c); own.setText(dev.nxnative.android.Tx.s(dev.nxnative.android.R.string.ui349_on_or_off_is_kept_for_this_game_the_othe)); own.setTextSize(12); box.addView(own); }
         st.setTextSize(12);
         box.addView(st);
         // Only the target rates and multipliers the main screen can show (PanelRates: its modes held to Android's peak refresh setting), with a line saying why when some are left out
@@ -207,20 +239,35 @@ final class Lsfg {
         if (hz > 0 && (mv.length < PanelRates.MULTS.length || tv.length < PanelRates.TARGETS.length + 1)) {
             TextView lim = new TextView(c); lim.setText(Tx.s(R.string.game_lsfg_screen_limit, hz)); lim.setTextSize(12); opts.addView(lim);
         }
-        TextView l3 = new TextView(c); l3.setText(Tx.s(R.string.game_motion_estimation_resolution_lower_i)); opts.addView(l3);
-        opts.addView(choice(c, FLOWS, flow(c, titleId), new String[]{"25%", "50%", "75%", "100%"}, v -> { prefs(c).edit().putInt(key("lsfg_flow", titleId), v).commit(); apply.run(); }));
-        TextView l4 = new TextView(c); l4.setText(Tx.s(R.string.game_lsfg_shaders)); opts.addView(l4);   // the shader set (lsfg_chain.c: performance or quality)
-        opts.addView(choice(c, new int[]{0, 1}, quality(c, titleId) ? 1 : 0, new String[]{Tx.s(R.string.game_performance), Tx.s(R.string.game_lsfg_quality)},
+        TextView l3 = new TextView(c); l3.setText(Tx.s(R.string.game_motion_estimation_resolution_lower_i)); lsfgOnly.addView(l3);
+        lsfgOnly.addView(choice(c, FLOWS, flow(c, titleId), new String[]{"25%", "50%", "75%", "100%"}, v -> { prefs(c).edit().putInt(key("lsfg_flow", titleId), v).commit(); apply.run(); }));
+        TextView l4 = new TextView(c); l4.setText(Tx.s(R.string.game_lsfg_shaders)); lsfgOnly.addView(l4);   // the shader set (lsfg_chain.c: performance or quality)
+        lsfgOnly.addView(choice(c, new int[]{0, 1}, quality(c, titleId) ? 1 : 0, new String[]{Tx.s(R.string.game_performance), Tx.s(R.string.game_lsfg_quality)},
                             v -> { prefs(c).edit().putBoolean(key("lsfg_quality", titleId), v == 1).commit(); apply.run(); }));
+        opts.addView(lsfgOnly);
         box.addView(opts);
         vis.run();
         return st;
     }
 
-    /** The running game's settings to the host (its own, else the main screen's) */
+    /** What the chosen generator needs (Settings and Game settings; in game the host's own state is shown): nothing, or the Lossless.dll found or missing */
+    private static String need(Context c, String titleId) {
+        int v = generator(c, titleId);
+        if (v == FrameGenChoice.OFF) return "";
+        if (v == FrameGenChoice.ZEROFG) return Tx.s(R.string.fg_zerofg_note);
+        return find(c) != null ? note : Tx.s(R.string.game_put_dll_in_documents);
+    }
+
+    /** The generator the running game was last given (env at its start, then push); null: none (it started with Off) */
+    private static String sent;
+
+    /** The running game's settings to the host (its own, else the main screen's): the generator first, only when it changed (the host switches at the next game frame; a
+     *  multiplier or target change leaves alone a DM_FG_BACKEND line of env.txt), then on / off and the settings */
     static void push(Context c, String titleId) {
         boolean enabled = on(c, titleId);
         dev.peanuts.display.RunningDisplayMode.beforeFrameGeneration(c, enabled);   // Peanuts 0.2.1: release the window request before enabling FG
+        String g = FrameGenChoice.backend(generator(c, titleId));
+        if (enabled && !g.equals(sent)) { Native.frameGenBackendSet(g); sent = g; }
         if (!Native.s1) Native.frameGenQuality(quality(c, titleId));
         Native.frameGenSet(enabled, multiplier(c, titleId), target(c, titleId), flow(c, titleId));
     }

@@ -20,6 +20,9 @@ NXHOST_API bool nxhost_input_key(int device, int keycode, bool down);
 // MotionEvent from dispatchGenericMotionEvent (SOURCE_JOYSTICK / SOURCE_GAMEPAD): one axis (MotionEvent.AXIS_*), or every axis of one event at once (published once)
 NXHOST_API bool nxhost_input_axis(int device, int axis, float value);
 NXHOST_API bool nxhost_input_axes(int device, const int *axes, const float *values, int n);
+// One controller's own setup (the launcher's Controllers page), before or after it connects, at once while it plays: its button map (as DM_PAD_MAP; NULL or "": DM_PAD_MAP's),
+// each stick's dead zone (0..0.9, < 0: the default) and range (0.5..1.5, <= 0: 1), and the right stick's inverted axes (NXIN_INVERT_RX 1 | NXIN_INVERT_RY 2). Forgotten when the device goes
+NXHOST_API void nxhost_input_device_setup(int device, const char *map, float dz_left, float dz_right, float range_left, float range_right, int invert_right);
 NXHOST_API void nxhost_input_deadzone(float dz);   // radial stick dead zone, 0..0.9 (default 0.1, or DM_PAD_DEADZONE)
 // A gamepad's own motion sensors (the launcher reads them with InputDevice.getSensorManager, PadMotion.java): one sample of the device's accelerometer (m/s², Android's specific force)
 // and gyroscope (rad/s) in the controller's frame, as player n's six-axis sensor (dm_motion_set), a rest offset taken off the gyro (pad_motion.h). DM_MOTION_AXES maps the controller's
@@ -34,6 +37,8 @@ NXHOST_API void nxhost_input_touch(int action, int id, float x, float y);
 // Cherry (Peanuts 0.2.0): the touch with its contact's size (diameter in screen heights, 0: none), and the on-screen controls' feel (input_map.c nxin_touch_tune)
 NXHOST_API void nxhost_input_touch2(int action, int id, float x, float y, float size);
 NXHOST_API void nxhost_touch_tune(int pair, int diagonal, bool dpad_slide, int method, int contact);
+// The on-screen right stick's inverted axes (NXIN_INVERT_RX 1 | NXIN_INVERT_RY 2; 0: none), at once
+NXHOST_API void nxhost_touch_invert(int invert_right);
 // The view's size in pixels and where the game's picture lies in it (normalized; 0, 0, 1, 1 when the picture fills the view)
 NXHOST_API void nxhost_touch_layout(float view_w, float view_h, float pic_x, float pic_y, float pic_w, float pic_h);
 NXHOST_API void nxhost_touch_controls_enable(bool on);   // on by default; off sends every touch to the game (a gamepad is in use, say)

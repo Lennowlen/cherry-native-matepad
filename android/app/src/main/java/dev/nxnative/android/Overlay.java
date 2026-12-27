@@ -191,6 +191,8 @@ final class Overlay {
     private static void line(SpannableStringBuilder s, String t) { s.append(s.length() > 0 ? "\n" : "").append(t); }
 
     /** "CPU 2.7/3.6" and a line per further cluster ("3.1/4.6 GHz"): cap / top clock in GHz, main cluster first */
+    /** The frame generator the host runs ("ZeroFG", "LSFG"), "FG" when it names none */
+    private static String generator() { String g = FrameGenChoice.running(Native.frameGenBackend()); return g != null ? g : "FG"; }
     private void caps(SpannableStringBuilder s) {
         int n = 0;
         for (Cluster k : clusters) {
@@ -230,7 +232,7 @@ final class Overlay {
         // EVOLVED: 276 item 7 — with the measurement item on, one block (MeasureText.lines, in its order) takes the place of the old frame time, GPU, CPU caps and memory lines
         if (meas) {
             if (ticks % 2 == 1 || measured.isEmpty()) { measured = Native.s1 ? measured : MeasureText.lines(Native.measureStatus()); readBattery(); }   // 298 item 5: the S1 host has no measureStatus   // once a second: a string from the host, the temperature
-            if (fps && (rate[3] == 1 || rate[3] == 2)) line(s, "LSFG");
+            if (fps && (rate[3] == 1 || rate[3] == 2)) line(s, generator());
             for (String m : measured) {
                 line(s, m);
                 if (m.startsWith("Therm ")) {
@@ -242,8 +244,8 @@ final class Overlay {
             return s;
         }
         if (fps && fresh) line(s, String.format(Locale.ROOT, "%.1f ms", rate[2]));
-        if (fps && (rate[3] == 1 || rate[3] == 2)) line(s, "LSFG");
-        if (fps && rate[3] < 0) line(s, "no LSFG");
+        if (fps && (rate[3] == 1 || rate[3] == 2)) line(s, generator());
+        if (fps && rate[3] < 0) line(s, "no FG");   // the one chosen could not run (the in-game panel says why)
         if (gpu && fresh && rate[5] >= 0) line(s, String.format(Locale.ROOT, "GPU %.1f ms", rate[5]));
         if (cpu) caps(s);
         if (Prefs.overlayItem(ctx, "soc")) dev.peanuts.overlay.SocTemp.append(s);   // PEANUTS: SoC temperature line (SocTemp)

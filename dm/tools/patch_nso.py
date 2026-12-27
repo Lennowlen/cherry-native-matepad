@@ -216,6 +216,7 @@ if NAME == 'main' and BUILD_ID not in PATCHES['FRAME_STEP']:
 # Ordinary matched stubs do not declare a frame step. Keep their FPS dependency
 # separate: finding the engine interval alone does not prove every consumer scales.
 STUB_RULES = PATCHES['MATCH_STUBS'].get(os.path.basename(os.environ.get('DM_GAME', '').rstrip('/')), {}).get(NAME, [])
+STUB_RULES = [r for r in STUB_RULES if r.get('build_id', BUILD_ID) == BUILD_ID]   # a rule located in the image belongs to one registered build
 assert all(isinstance(r.get('fps_required', False), bool) for r in STUB_RULES), 'fps_required must be a bool'
 NATIVE_FPS_BLOCKED = any(r.get('fps_required', False) for r in STUB_RULES)
 STUB_MATCH = None
@@ -384,6 +385,12 @@ def emit_tp(reg):
     else: emit(MRS_TPIDRRO(reg))
 
 def emit_slot_addr(base, key_reg, kind):
+    if TARGET == 'android':
+        # On Android, thread slot offsets in plat_slots_t are fixed constants (K18=0, KTLS=8, KTLR=16, KGATE=24):
+        # avoid adrp + ldr KEY_PAGE + add at every rewritten x18 / TLS / gate site.
+        off = KEY_INDEX[kind] * 8
+        if off: emit(ADDI(base, base, off))
+        return
     emit_key_addr(key_reg, kind); emit(ADDR(base, base, key_reg))
 
 # ---- Encoders: dm/tools/nso_asm.py (imported above) ----
@@ -438,6 +445,13 @@ def sp_delta(ins):
     assert not re.match(r'(sp|wsp),', ins.op_str), f'writes sp: {ins.address:x} {ins.op_str}'
     return 0
 
+def x18_readonly(ins):
+    """Instructions guaranteed never to write their x18 operand (pure compares and non-writeback stores)."""
+    m = ins.mnemonic
+    if m in ('cmp', 'cmn', 'tst'): return True
+    if m in ('str', 'strb', 'strh', 'stur', 'sturb', 'sturh', 'stp', 'stnp') and '!' not in ins.op_str and '],' not in ins.op_str: return True
+    return False
+
 def site_plain(ins):
     S, T = pick(regs_in(ins))
     dlt = sp_delta(ins)
@@ -446,7 +460,8 @@ def site_plain(ins):
     start = here()
     emit(STP(S, T, 31, save)); emit_tp(T); emit_slot_addr(T, S, 'K18'); emit(LDRX(S, T))
     emit(subst(ins, S))
-    emit(STRX(S, T))                 # Always write back: capstone can miss reporting a write (the adds w18 instance)
+    if not x18_readonly(ins):
+        emit(STRX(S, T))             # Write back unless guaranteed read-only: capstone can miss reporting a write (the adds w18 instance)
     emit(LDP(S, T, 31, save - dlt)); emit(BX(here(), ins.address + 4))
     return start
 

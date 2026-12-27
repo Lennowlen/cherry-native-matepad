@@ -34,6 +34,7 @@ int vka_shlib_empty(vka_shlib *L, dmsh_vk_header *h, const char *chain, const ch
 
 uint64_t vka_shlib_key(const uint8_t md[8]);   // the host's 8-byte program key (prog_key) as the library's sort key: its 16 hex digits read as one big-endian number
 const dmsh_vk_entry *vka_shlib_find(const vka_shlib *L, uint64_t key);   // NULL = not in the library
+int vka_depth_copy_module(const vka_shlib *lib, const dmsh_vk_entry *e);   // vka_shader.c: the profile's vk_depth_copy pixel shader, replaced on Qualcomm's older drivers
 static inline const dmsh_vk_bind *vka_shlib_binds(const vka_shlib *L, const dmsh_vk_entry *e) { return L->bind + e->bind; }
 const dmsh_vk_module *vka_shlib_module(const vka_shlib *L, const dmsh_vk_entry *e, int variant);   // NULL = no module of that variant
 // Offsets in the blob: the low 32 bits and the high bits of their records (a blob past 4 GiB; 0 in a smaller one)

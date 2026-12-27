@@ -79,11 +79,12 @@ static void fastboot_apply(void) {
     }
     free(s);
 }
+void dm_w3_start(void);   // hle_fs.c: The Witcher 3's output, 3D scene and shadows
 void dm_detail_start(void);   // Cherry (AnkaNative b2c0f4c, MIT) - hle_fs.c: Game settings > Ground plants and stones (DM_DETAIL)
 static void host_preload(int argc, char **argv) {
     g_t0_ns = proc_start_mono_ns();
     fastboot_apply();
-    dm_detail_start();   // its overlay before the game mounts its RomFS
+    dm_w3_start(); dm_detail_start();   // its overlay before the game mounts its RomFS
     flags_init();
     if (argc < 2) die("usage: dmhost <dir> [mod...] [-- game arguments...]");
     // Time zone: a game gets local time from nn::time (ToCalendarTime / ToPosixTime, hle_time.c), which converts with the host's zone, so its screens show this machine's time.
@@ -141,6 +142,7 @@ static void host_preload(int argc, char **argv) {
     if (!n) { static const char *def[] = DM_GAME_MODULES; for (int k = 0; k < DM_GAME_NMOD; k++) names[n++] = def[k]; }   // default module list from the game profile's modules (Mario: main sdk)
 #endif
     load_modules(argv[1], names, n);
+    { void dm_mewg_ram_start(void) __attribute__((weak)); if (&dm_mewg_ram_start) dm_mewg_ram_start(); }   // Mewgenics with RAM saver on (android/mewg_ram.c)
     dm_cheats_init();   // the Atmosphère cheat files for this build (hle_cheats.c): picked by first 16 hex digits of main's build ID, which the loader knows now
     dm_sdk_major();   // logs the SDK version, which SDK-dependent behaviour follows (loader.c)
     uint64_t ta = now_ns();

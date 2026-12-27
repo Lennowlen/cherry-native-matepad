@@ -80,9 +80,31 @@ static result run(int budget) {
     return r;
 }
 
+// Neighbours of a page the host writes every frame, in blocks from the start (The Witcher 3, 2026-12-25): the textures beside it must stop uploading again, a write into
+// one of them must still be seen, and with DM_DIRTY_HOT=0 they upload every frame (the failure)
+static void hot(int on) {
+    setenv("DM_DIRTY_HOT", on ? "1" : "0", 1); setenv("DM_DIRTY_BLOCK_AT", "0", 1); crash_install();
+    g_pg = (size_t)getpagesize(); g_np = POOL / g_pg; g_cut = calloc(g_np, 1);
+    g_pool = mmap(NULL, POOL, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0); nvn_dirty_add_range(g_pool, POOL);
+    enum { B = 400, F = 100 }; size_t bs = 64 << 10; uint64_t st[B] = {0}; long late = 0, miss = 0;
+    for (int f = 0; f < F; f++) for (int b = 0; b < B; b++) {
+        uint8_t *w = g_pool + b * bs, *t = w + bs - g_pg;   // the block's first page written by the host, its last a texture
+        if (nvn_dirty_since(t, g_pg, st[b])) { st[b] = nvn_dirty_now(); nvn_dirty_protect(t, g_pg); if (f > 20) late++; }
+        prep_write(w, 16); w[0] = (uint8_t)f;
+        if (f > 20 && f % 10 == 0) { if (f % 20) prep_write(t, 16); t[0] = (uint8_t)f; if (!nvn_dirty_since(t, g_pg, st[b])) miss++; }   // by the host, by a fault
+    }
+    uint64_t fa, pr; nvn_dirty_stats(&fa, &pr);
+    printf("neighbours, DM_DIRTY_HOT=%d: %ld uploads after frame 20, %llu pages released by host writes, %d hot cells, %ld map cuts, %ld writes missed\n", on, late, (unsigned long long)pr, nvn_dirty_hot_cells(), g_ncut, miss);
+    CHECK(!miss, "no write into a neighbour is missed");
+    if (on) CHECK(late <= B * 8, "neighbours of a page written every frame upload only for their own writes"); else CHECK(late > B * 70, "without it they upload again every frame");
+    nvn_dirty_remove_range(g_pool); CHECK(nvn_dirty_hot_cells() == 0, "a retired pool gives its hot cells back");
+}
+static void run_hot(int on) { fflush(stdout); pid_t pid = fork(); if (!pid) { hot(on); fflush(stdout); _exit(g_fail != 0); } int st = 0; waitpid(pid, &st, 0); if (!WIFEXITED(st) || WEXITSTATUS(st)) g_fail++; }
+
 int main(void) {
     setenv("DM_DIRTY_BLOCK_KB", "64", 1);     // Android's block size (the Mac's default is by the page)
     setenv("DM_DIRTY_BLOCK_AT", "4096", 1);   // scaled down with the pool (8,192 regions on the phone)
+    run_hot(0); run_hot(1);
     result a = run(0), b = run(1), c = run(2);
     printf("unbounded: peak %ld maps of a model limit of %d, %ld at the end, blocks of %zu KiB, %ld writes missed\n", a.peak, MODEL_MAX, a.end, a.block >> 10, a.missed);
     printf("budget:    peak %ld maps, %ld at the end, blocks of %zu KiB, %ld compactions, %ld writes missed\n", b.peak, b.end, b.block >> 10, b.compactions, b.missed);

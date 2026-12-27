@@ -479,7 +479,7 @@ public final class ControllersActivity extends Activity implements InputManager.
             View buttons = item("Buttons", buttonsLine(s), v -> { mode = BUTTONS; render(); });
             list.addView(buttons);
             list.addView(item(s.setUp ? "Set up again" : "Set up", s.setUp ? "Press each button once" : "Not set up yet. Press each button once, about a minute", v -> startWizard(d)));
-            list.addView(item("Sticks", "Dead zone " + PadSetup.percent(s.dzLeft) + " and " + PadSetup.percent(s.dzRight), v -> { mode = STICKS; render(); }));
+            list.addView(item("Sticks", "Dead zone " + PadSetup.percent(s.dzLeft) + " and " + PadSetup.percent(s.dzRight) + (s.invert() == 0 ? "" : dev.nxnative.android.Tx.s(dev.nxnative.android.R.string.ctl_inverted)), v -> { mode = STICKS; render(); }));
             rumbleActive = vibrator(d) != null;
             rumbleRow = setting("Rumble", rumbleActive ? PadSetup.RUMBLE_NAMES[s.rumble] : sentOnByAyn(d) ? "Not while the AYN Thor's mapping service passes it on" : "Not on this controller", rumbleActive ? v -> rumble(d) : null);
             list.addView(rumbleRow.view);
@@ -913,7 +913,7 @@ public final class ControllersActivity extends Activity implements InputManager.
         InputDevice d = shown();
         PadSetup s = PadPrefs.get(this, d);
         content.addView(PUi.header(this, PUi.back(this, v -> { mode = PAGE; render(); }), "Sticks", dev.nxnative.android.Tx.s(dev.nxnative.android.R.string.pads_player_n, (player + 1)) + ": " + name(d),
-                PUi.button(this, dev.nxnative.android.Tx.s(dev.nxnative.android.R.string.touch_reset), PUi.Kind.QUIET, v -> { PadSetup t = PadPrefs.get(this, d); t.dzLeft = t.dzRight = -1; t.rangeLeft = t.rangeRight = 1; PadPrefs.put(this, d, t); render(); })));
+                PUi.button(this, dev.nxnative.android.Tx.s(dev.nxnative.android.R.string.touch_reset), PUi.Kind.QUIET, v -> { PadSetup t = PadPrefs.get(this, d); t.dzLeft = t.dzRight = -1; t.rangeLeft = t.rangeRight = 1; t.invertRightX = t.invertRightY = false; PadPrefs.put(this, d, t); render(); })));
         boolean land = land();
         LinearLayout row = land ? PUi.row(this) : content;
         if (land) { row.setGravity(Gravity.TOP); PUi.add(content, row, 8); }
@@ -937,6 +937,10 @@ public final class ControllersActivity extends Activity implements InputManager.
                 PadSetup t = PadPrefs.get(this, d); if (st == 0) t.rangeLeft = v / 100f; else t.rangeRight = v / 100f; PadPrefs.put(this, d, t);
                 stickViews[st].range = v / 100f; stickViews[st].invalidate();
             }));
+            if (i == 1) {
+                card.addView(invert(dev.nxnative.android.Tx.s(dev.nxnative.android.R.string.ctl_inv_ud), dev.nxnative.android.Tx.s(dev.nxnative.android.R.string.ctl_inv_ud_s), s.invertRightY, on -> { PadSetup t = PadPrefs.get(this, d); t.invertRightY = on; PadPrefs.put(this, d, t); }));
+                card.addView(invert(dev.nxnative.android.Tx.s(dev.nxnative.android.R.string.ctl_inv_lr), dev.nxnative.android.Tx.s(dev.nxnative.android.R.string.ctl_inv_lr_s), s.invertRightX, on -> { PadSetup t = PadPrefs.get(this, d); t.invertRightX = on; PadPrefs.put(this, d, t); }));
+            }
             if (land) {
                 LinearLayout.LayoutParams lp = PUi.weight();
                 if (i == 1) lp.leftMargin = PUi.dp(this, 12);
@@ -945,6 +949,15 @@ public final class ControllersActivity extends Activity implements InputManager.
         }
         PUi.add(content, PUi.small(this, dev.nxnative.android.Tx.s(dev.nxnative.android.R.string.pads_stick_dot)), 12);
         second(c -> testHalf(c, d, "Press anything to test it. What you press lights up."));
+    }
+
+    /** A switch of the right stick's card: one axis turned over for games (the circle above keeps showing the stick as it is) */
+    private View invert(String title, String value, boolean on, java.util.function.Consumer<Boolean> set) {
+        PUi.Setting r = setting(title, value, null);
+        r.toggle(this, on, (b, now) -> { set.accept(now); Feel.toggled(b, now); });
+        r.view.setOnClickListener(v -> r.toggle.toggle());
+        r.view.setFocusable(true);
+        return r.view;
     }
 
     private View slider(String label, int value, int min, int max, java.util.function.IntConsumer set) {
@@ -1013,7 +1026,7 @@ public final class ControllersActivity extends Activity implements InputManager.
     private void sticksMoved(MotionEvent e) {
         if (stickViews == null) return;
         InputDevice dev = e.getDevice();
-        boolean z = dev != null && dev.getMotionRange(MotionEvent.AXIS_Z) != null;
+        boolean z = dev != null && dev.getMotionRange(MotionEvent.AXIS_Z) != null && !PadView.zTriggers(e);   // not the triggers of a pad with no key layout (ZAxes)
         float[][] v = {{e.getAxisValue(MotionEvent.AXIS_X), e.getAxisValue(MotionEvent.AXIS_Y)},
                 {e.getAxisValue(z ? MotionEvent.AXIS_Z : MotionEvent.AXIS_RX), e.getAxisValue(z ? MotionEvent.AXIS_RZ : MotionEvent.AXIS_RY)}};
         for (int i = 0; i < 2; i++) {
@@ -1340,8 +1353,16 @@ public final class ControllersActivity extends Activity implements InputManager.
                 MotionEvent.AXIS_LTRIGGER, MotionEvent.AXIS_RTRIGGER, MotionEvent.AXIS_BRAKE, MotionEvent.AXIS_GAS, MotionEvent.AXIS_HAT_X, MotionEvent.AXIS_HAT_Y};
         String out = null;
         float best = 0.6f;
+        boolean zt = PadView.zTriggers(e);   // a pad with no key layout: Z / RZ are its triggers, resting at -1 (ZAxes): pressed past half as BUTTON_L2 / R2
         for (int a : ax) {
             float v = e.getAxisValue(a), was = lastAxis[a];
+            if (zt && (a == MotionEvent.AXIS_Z || a == MotionEvent.AXIS_RZ)) {
+                v = ZAxes.pressed(v);
+                lastAxis[a] = v;
+                if (v <= best || was > 0.6f) continue;
+                best = v; out = a == MotionEvent.AXIS_Z ? "BUTTON_L2" : "BUTTON_R2";
+                continue;
+            }
             lastAxis[a] = v;
             if (Math.abs(v) <= best || Math.abs(was) > 0.6f) continue;   // the biggest new push wins (a diagonal counts once)
             best = Math.abs(v);

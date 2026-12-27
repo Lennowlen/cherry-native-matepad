@@ -249,7 +249,7 @@ __attribute__((visibility("default"))) int nxhost_vk_readiness(char *buf, int n)
         put(&o, "driver.id=%d\n", (int)pdr.driverID);
         put_str(&o, "driver.name", pdr.driverName); put_str(&o, "driver.info", pdr.driverInfo);
         put(&o, "driver.conformance=%u.%u.%u.%u\n", pdr.conformanceVersion.major, pdr.conformanceVersion.minor, pdr.conformanceVersion.subminor, pdr.conformanceVersion.patch);
-        put(&o, "driver.kind=%s\n", drv_id == VK_DRIVER_ID_MESA_PANVK ? "panvk" : drv_id == VK_DRIVER_ID_ARM_PROPRIETARY ? "arm-prop" : "other");
+        put(&o, "driver.kind=%s\n", drv_id == VK_DRIVER_ID_MESA_PANVK ? "panvk" : p2.properties.vendorID == 0x19E5 ? "maleoon" : drv_id == VK_DRIVER_ID_ARM_PROPRIETARY ? "arm-prop" : "other");
         if (drv_id == VK_DRIVER_ID_ARM_PROPRIETARY) {
             const char *rp = pdr.driverInfo;
             while (*rp) {

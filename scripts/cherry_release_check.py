@@ -177,6 +177,13 @@ def check_s2(apks):
     print(f'switch 2: {len(games)} games ({len(tableless)} take their shader tables from the dump)')
 
 
+# A native method of the launcher that one host lacks ends every game of that host at its first call (353v7: no Switch 1 game opened)
+def check_natives():
+    r = subprocess.run([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), 'check_jni.py'), '--source'], capture_output=True, text=True)
+    print(r.stdout.strip())
+    if r.returncode: fail('native methods', 'a host lacks some of the launcher\'s native methods (above) ' + r.stderr.strip())
+
+
 if __name__ == '__main__':
     check_tools_zip(sys.argv[1:])
     check_s2(sys.argv[1:])
@@ -185,5 +192,6 @@ if __name__ == '__main__':
     check_mojibake()
     check_arrays()
     check_patches()
+    check_natives()
     print(f'{len(failures)} problem(s)')
     sys.exit(1 if failures else 0)

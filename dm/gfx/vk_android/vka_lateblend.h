@@ -18,6 +18,7 @@ typedef struct {   // a draw's dynamic state that the pipeline key does not hold
     uint8_t stencil_write;   // vklb_stencil_writes
     uint8_t raster_discard;  // no fragment reaches the targets: what such a draw does is elsewhere (its vertex work)
     uint8_t mem_writes;      // a stage writes storage buffers, images or global memory (vka_draw.c draw_writes)
+    uint8_t depth_tested;    // a depth test that can fail, with a depth attachment
     uint8_t mesh;            // a task / mesh pipeline (made on the frame path, as with DM_VK_PSO_ASYNC)
 } vklb_draw;
 
@@ -50,6 +51,8 @@ static inline int vklb_blend_ok(const vka_gkey *k) {
     return written > 0;
 }
 // The whole rule: 1 = the draw may be skipped while its pipeline is made in the background (the pass's own rule, vka_pso_redrawn, still applies on top), 0 = it waits
+// A colour draw that no depth test limits waits too: it is a layer of a 2D picture (menus, HUD, a full-screen effect), and a game may compose such a picture once and copy it. The copy
+// then lacks the layer for good, though the target itself is drawn every frame: Mario Kart World's route map kept the menu before it as its background (Banana bdb89cb2)
 static inline int vklb_late_ok(const vka_gkey *k, const vklb_draw *d) {
-    return !d->mesh && !d->depth_write && !d->stencil_write && !d->raster_discard && !d->mem_writes && vklb_blend_ok(k);
+    return !d->mesh && !d->depth_write && !d->stencil_write && !d->raster_discard && !d->mem_writes && d->depth_tested && vklb_blend_ok(k);
 }

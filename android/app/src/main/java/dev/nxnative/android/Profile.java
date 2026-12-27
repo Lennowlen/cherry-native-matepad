@@ -686,6 +686,7 @@ final class Profile {
             p.cheats = c.length > 30 && c[30].equals("1");
             p.mods = c.length > 31 && c[31].equals("1");
             p.displayModes = c.length > 32 ? c[32] : "";   // EVOLVED: 272 (GameDisplay)
+            if (c.length > 33 && c[33].equals("1")) p.fpsLimitMax = 120;   // game.tsv guest_vk high_rate: a Vulkan game whose frame limit may go above 60 (FrameRateCaps offers 90 and 120 where the display has them)
             out.add(p);
         }
         return Collections.unmodifiableList(out);

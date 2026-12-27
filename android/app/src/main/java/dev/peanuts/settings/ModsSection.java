@@ -785,7 +785,8 @@ public final class ModsSection {
             v.stopTitle = "";   // nothing to build, and its Mod kit row says why
             return v;
         }
-        v.plan = ModBuild.compose(profileModules, codeMods, dev.nxnative.android.BuildConfig.NX_GENERIC_HOST);
+        v.plan = ModBuild.compose(profileModules, codeMods,
+                dev.nxnative.android.BuildConfig.NX_GENERIC_HOST || dev.nxnative.android.Chains.s1(titleId));   // the S1 host is always the generic one (GenericProfile)
         if (v.plan.refusal != null) { v.stopTitle = "Cannot build with these mods"; v.stopText = v.plan.refusal; return v; }
         v.warning = ModdedBuild.exlaunchWarning(profileModules, v.plan);
         v.id = ModStore.variantId(titleId, codeMods);

@@ -19,6 +19,7 @@
 #include "vka_cachefile.h"
 #include "vka_modmap.h"
 #include "vka_psogate.h"
+#include "vka_depth_copy_spv.h"
 #include "plat/plat.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -194,7 +195,8 @@ static int lib_load(void) {
             // host's header, so every key is a miss (noted, requested, its draws skipped until the layer has it). Its translator answers are the ones this host's tools build
             // the layer with (DMSH_VK_SUBGROUP_SIZE, DMSH_VK_SSBO_ALIGN), so the subgroup plan below is the layer's
             char e2[256];
-            if (!vka_shlib_empty(&g_lib, &g_lib_empty_h, DMSH_CHAIN, DMSH_VK_CHAIN, DM_GAME_ID, DMSH_VK_ABI, DMSH_VK_SUBGROUP_SIZE, DMSH_VK_SSBO_ALIGN, e2, sizeof e2)) {
+            if (!vka_shlib_empty(&g_lib, &g_lib_empty_h, DMSH_CHAIN, DMSH_VK_CHAIN, DM_GAME_ID, DMSH_VK_ABI, DMSH_VK_SUBGROUP_SIZE,
+                                 V.sb_align > DMSH_VK_SSBO_ALIGN ? (unsigned)V.sb_align : DMSH_VK_SSBO_ALIGN /* vk_android_build.py device_ssbo_align */, e2, sizeof e2)) {
                 VRED("no shader library at %s and no empty one made (%s): nothing is drawn", path, e2); return 0; }
             VRED("no shader library at %s (the pack's shaders/" DMSH_VK_DIR_PREFIX "%s: %s) and none of another version with this host's ABI %s: playing with an empty one; the shader "
                  "layer (%s) makes each shader the game asks for while it runs, and the draws and dispatches that need one are skipped until it has it", path, DMSH_VK_CHAIN, why, DMSH_VK_ABI, layer_root());
@@ -666,6 +668,7 @@ static void er_words(const dmsh_vk_entry *e, uint32_t **w, size_t *nb) {
 // The library's words for a module, made ready for this device: subgroups of one lane where the stage has none (single_lane) or half-subgroup shuffles as broadcasts
 // (half_bcast; sub_words), a geometry shader's empty runs filled (gs_fill)
 static void prep_words(const dmsh_vk_entry *e, uint64_t key, uint32_t **w, size_t *nb) {
+    if (e->reserved) key = e->key;   // (vka_memu_fs_of: the lists name the library's shader)
     if (e->flags & DMSH_VK_F_SUBGROUP) { sub_words(key, e->stage, e->stage, w, nb); cs_pad_wave(key, e, w, nb); }   // 350 (PR #967): small compute workgroups padded to a wave
     vka_shader_gs_fill(key, e->stage, w, nb);
     ubo_row_mask(key, e->stage, w, nb);   // 350 (PR #968): last, so every chain the module has by then is covered
@@ -924,9 +927,26 @@ static void texid_hist(uint64_t key, uint32_t **w, size_t *nb) {
 }
 // A library module's words. With the mesh draws drawn through compute (V.memu, vka_memu.c), a pixel shader of per-primitive inputs is only ever drawn behind the generated
 // vertex shader: every module of it is made from its words with those inputs flat (vka_memu_fs_flat), so the variants and retypes made from them are too. A pixel shader the
-// profile names in fs_nan_zero has its colour outputs made finite here for the same reason (fs_nan_zero)
+// profile names in fs_nan_zero has its colour outputs made finite here for the same reason (fs_nan_zero). A pixel shader's form that reads its mesh program's primitive ID
+// at a location (vka_memu_fs_of, e->reserved) has the built-in input moved there, in every module too
+// A profile's vk_depth_copy pair on Qualcomm's older drivers (V.qcom_old): the interpolated coordinate of a depth-only screen triangle can jump between tiles there, so the shader takes it
+// from the pixel's place in the viewport (vka_depth_copy.frag). The descriptors are checked, for older libraries. Not with the resolution scale, whose viewport is another one
+int vka_depth_copy_module(const vka_shlib *lib, const dmsh_vk_entry *e) {
+    if (!V.qcom_old || !DM_GAME_DEPTH_COPY_FS || !e || e->key != DM_GAME_DEPTH_COPY_FS || e->stage != DMSH_VK_STAGE_FS || e->bind_count != 2 || vka_rs_on()) return 0;
+    const dmsh_vk_bind *b = vka_shlib_binds(lib, e);
+    return b && !b[0].set && !b[1].set && b[0].count == 1 && b[1].count == 1 && b[0].binding == 256 && b[0].kind == DMSH_VK_KIND_SUPPORT && b[0].desc == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER &&
+           b[1].binding == 257 && b[1].kind == DMSH_VK_KIND_TEX && b[1].desc == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+}
 static uint32_t *lib_words(const vka_shlib *L, const dmsh_vk_entry *e, const dmsh_vk_module *m, size_t *nb, char *err, size_t errn) {
+    if (vka_depth_copy_module(L, e)) {
+        uint32_t *copy = malloc(sizeof vka_depth_copy_frag);
+        if (!copy) { snprintf(err, errn, "out of memory for the depth copy shader"); return NULL; }
+        memcpy(copy, vka_depth_copy_frag, sizeof vka_depth_copy_frag); *nb = sizeof vka_depth_copy_frag;
+        VLOG("depth copy %016llx: viewport coordinates for the screen triangle", (unsigned long long)e->key);
+        return copy;
+    }
     uint32_t *w = vka_shlib_spirv(L, m, nb, err, errn);
+    if (w && e && e->stage <= DMSH_VK_STAGE_GS && V.props.limits.maxCombinedClipAndCullDistances == 8) *nb = vka_spv_trim_cull(w, *nb / 4) * 4;   // eight clip distances and a spare cull distance: one over the limit
     // Refuse only modules declaring Int64ImageEXT. Ordinary modules and buffer
     // address lowering remain available on devices without 64-bit image atomics.
     if (w && !V.image_atomic64) {
@@ -946,10 +966,36 @@ static uint32_t *lib_words(const vka_shlib *L, const dmsh_vk_entry *e, const dms
         if (o) { free(w); w = o; *nb = on * 4; }
         else if (e2[0]) { static _Atomic int n; if (atomic_fetch_add(&n, 1) < 8) VRED("pixel shader %016llx: per-primitive inputs not made flat (%s): its pipelines are refused", (unsigned long long)e->key, e2); }
     }
+    if (w && e && e->stage == DMSH_VK_STAGE_FS && e->reserved) {
+        size_t on = 0; uint32_t *o = vka_memu_fs_pid(w, *nb / 4, (int)e->reserved - 1, &on, err, errn);
+        free(w); w = o; *nb = on * 4;   // (NULL: refused with the reason in err; as built it would read another ID)
+    }
     if (w && e && e->stage == DMSH_VK_STAGE_FS) bary_flatten(e->key, e, &w, nb);   // 350: every module of a pixel shader, on a device without barycentrics (a library built before per_vertex_inputs)
     if (w && e && e->stage == DMSH_VK_STAGE_FS) kill_demote(e->key, &w, nb);   // 350 (PR #965): early discards ahead of implicit derivatives made demotions, in every module of a pixel shader
     if (w && e && e->stage == DMSH_VK_STAGE_CS) loop_guard(e->key, &w, nb);   // 350: DM_VK_LOOP_GUARD (off by default), every module of a compute shader
     return w;
+}
+// EVOLVED: 273 — the adapted module of a compute shader the driver refused (vka_pso.c cs_build, vka_csretry.h): the words of the module it refused as made for the device
+// (lib_words, prep_words), through SPIRV-Tools' --redundancy-elimination and --simplify-instructions (libdmspvopt.so, dm/gfx/vk_android/spvopt), validated for
+// Vulkan 1.3 before and after. VK_NULL_HANDLE when the library or the passes are not there (*why says which); the caller destroys the module
+#include <dlfcn.h>
+VkShaderModule vka_shader_cs_adapted(vka_shader *s, const char **why) {
+    static int looked; static int (*adapt)(const uint32_t *, size_t, uint32_t **, size_t *); static void (*afree)(uint32_t *);
+    if (!looked) { looked = 1; void *h = dlopen("libdmspvopt.so", RTLD_NOW | RTLD_LOCAL);
+                   if (h) { adapt = (int (*)(const uint32_t *, size_t, uint32_t **, size_t *))dlsym(h, "dm_spvopt_adapt"); afree = (void (*)(uint32_t *))dlsym(h, "dm_spvopt_free"); } }
+    if (!adapt || !afree) { *why = "libdmspvopt.so not loaded"; return VK_NULL_HANDLE; }
+    char err[256]; const dmsh_vk_module *m = vka_shlib_module(s->lib, s->e, cs_variant(s));
+    size_t nb = 0; uint32_t *w = m ? lib_words(s->lib, s->e, m, &nb, err, sizeof err) : NULL;
+    if (!w) { *why = "no base module"; return VK_NULL_HANDLE; }
+    prep_words(s->e, s->key, &w, &nb);
+    uint32_t *o = NULL; size_t on = 0; int rc = adapt(w, nb / 4, &o, &on);
+    free(w);
+    if (rc || !o) { *why = rc == -3 ? "the passes or their validation failed" : "the adaptation failed"; return VK_NULL_HANDLE; }
+    VkShaderModuleCreateInfo ci = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = on * 4, .pCode = o};
+    VkShaderModule mod = VK_NULL_HANDLE; VkResult r = vk.vkCreateShaderModule(V.dev, &ci, NULL, &mod);
+    afree(o);
+    if (r) { *why = "vkCreateShaderModule refused the adapted words"; return VK_NULL_HANDLE; }
+    return mod;
 }
 static VkShaderModule spv_module_(VkDevice dev, const vka_shlib *L, const dmsh_vk_entry *e, const dmsh_vk_module *m, uint64_t key, const char **why, char *err, size_t errn, uint8_t *fcomp, dmsh_vk_bind *legacy, dmsh_vk_entry *vin, int deferred) {
     if (deferred && !legacy && !fcomp && !vin) return VK_NULL_HANDLE;
@@ -1231,7 +1277,14 @@ VkShaderModule vka_shader_img_module(vka_shader *s, uint64_t umask, uint64_t sma
     const dmsh_vk_module *m = vka_shlib_module(s->lib, s->e, var);
     size_t nb = 0; uint32_t *w = m ? lib_words(s->lib, s->e, m, &nb, err, sizeof err) : NULL;
     if (w) prep_words(s->e, s->key, &w, &nb);
-    size_t on = 0; uint32_t *o = w ? vka_spv_tex_variant(w, nb / 4, 0, umask, smask, vka_rs_q / 4.0f, &on, err, sizeof err) : NULL;   // (compute: stage 0's binding range)
+    size_t on = 0; uint32_t *o = NULL;
+    if (w && s->pool_rt) {   // the masks name the words its handles come from (vka_draw.c cs_pipe)
+        uint32_t at[64], c1b = UINT32_MAX; uint8_t cl[64]; int nt = s->n_tex_at, n = nt + s->n_im_at;
+        for (int k = 0; k < n; k++) { int bit = k < nt ? k : 48 + k - nt; at[k] = k < nt ? s->tex_at[k] : s->im_at[k - nt]; cl[k] = umask >> bit & 1 ? 1 : smask >> bit & 1 ? 2 : 0; }
+        for (uint32_t k = 0; k < s->e->bind_count; k++) if (s->b[k].kind == DMSH_VK_KIND_C1) c1b = s->b[k].binding;
+        o = vka_spv_pool_retype(w, nb / 4, DMSH_VK_SET_POOL, DMSH_VK_POOL_TEX_BINDING, DMSH_VK_POOL_IMG_BINDING, DMSH_VK_SET_DRAW, c1b != UINT32_MAX ? vka_shlib_c1(s->lib, s->e) : NULL, s->e->c1_len, c1b, at, cl, nt, n, &on, err, sizeof err);
+        if (!o && !err[0]) snprintf(err, sizeof err, "no read or write of these words' textures was found");
+    } else if (w) o = vka_spv_tex_variant(w, nb / 4, 0, umask, smask, vka_rs_q / 4.0f, &on, err, sizeof err);   // (compute: stage 0's binding range)
     if (o) { VkShaderModuleCreateInfo ci = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = on * 4, .pCode = o};
              VkResult r = vk.vkCreateShaderModule(V.dev, &ci, NULL, &mod); if (r) { snprintf(err, sizeof err, "vkCreateShaderModule %d", r); mod = VK_NULL_HANDLE; } }
     free(w); free(o);
@@ -1371,6 +1424,22 @@ void vka_shader_unpin(vka_shader *const *sh, int n) {
     for (int i = 0; i < n; i++) if (sh[i] && vka_mh_unpin(&sh[i]->pins) && rel && !sh[i]->own_mod) mods_drop(sh[i]);
     pthread_mutex_unlock(&g_mu);
 }
+// Which storage buffers a compute shader loads its image table handles from, for DM_VK_IMG_POOL_TEX (vka_tex.c vka_tex_img_pool_tex): read once, when the shader is made
+static void img_src_scan(vka_shader *s, const vka_shlib *L, const dmsh_vk_entry *e, const dmsh_vk_module *m) {
+    int pool = 0, tex = 0; uint32_t c1b = UINT32_MAX; for (uint32_t k = 0; k < e->bind_count; k++) { pool |= e->stage == DMSH_VK_STAGE_CS && s->b[k].kind == DMSH_VK_KIND_IMG_POOL; tex |= s->b[k].kind == DMSH_VK_KIND_TEX_POOL; if (s->b[k].kind == DMSH_VK_KIND_C1) c1b = s->b[k].binding; }
+    if (!pool && !tex) return;
+    size_t nb = 0; char err[96]; uint32_t *w = vka_shlib_spirv(L, m, &nb, err, sizeof err);
+    if (!w) return;
+    int left = 0, n;
+    if (tex) { n = vka_spv_img_pool_src(w, nb / 4, DMSH_VK_SET_POOL, DMSH_VK_POOL_TEX_BINDING, 0, DMSH_VK_SET_DRAW, c1b != UINT32_MAX ? vka_shlib_c1(L, e) : NULL, e->c1_len, c1b, s->tex_at, 48, &left); s->n_tex_at = (uint8_t)(n > 0 ? n : 0); }
+    if (!pool) { free(w); return; }
+    left = 0; n = vka_spv_img_pool_src(w, nb / 4, DMSH_VK_SET_POOL, DMSH_VK_POOL_IMG_BINDING, 0, DMSH_VK_SET_DRAW, c1b != UINT32_MAX ? vka_shlib_c1(L, e) : NULL, e->c1_len, c1b, s->im_at, 16, &left); s->n_im_at = (uint8_t)(n > 0 ? n : 0);
+    s->pool_rt = 1;
+    for (uint32_t k = 0; k < e->bind_count; k++) switch (s->b[k].kind) { case DMSH_VK_KIND_TEX: case DMSH_VK_KIND_TBUF: case DMSH_VK_KIND_IMG: case DMSH_VK_KIND_TEX_UBO: case DMSH_VK_KIND_TEX_C2A: case DMSH_VK_KIND_IMG_UBO: s->pool_rt = 0; }
+    left = 0; n = vka_spv_img_pool_src(w, nb / 4, DMSH_VK_SET_POOL, DMSH_VK_POOL_IMG_BINDING, 1, DMSH_VK_SET_DRAW, c1b != UINT32_MAX ? vka_shlib_c1(L, e) : NULL, e->c1_len, c1b, s->img_at, 16, &left); s->n_img_at = (uint8_t)(n > 0 ? n : 0);
+    if (n <= 0 || left) { static _Atomic int k; if (atomic_fetch_add(&k, 1) < 8) VLOGQ(pool, "shader %016llx: %d image handles come from no storage buffer word the scan can name (%d words named)", (unsigned long long)s->key, left, n); }
+    free(w);
+}
 // PEANUTS begin (350, from the Switch 1 engine): resolution scale (DM_RES_SCALE, vka_tex.c vka_resscale.inc): what a shader made while it is on does with the translator's
 // scale code: rs_fetch (it reads render_scale[1 + i]: vka_draw.c rs_fetch_fix brings its 2D textures to one scale), and the counts of the `res scale:` statistics line
 static void rs_scan(vka_shader *s, const vka_shlib *L, const dmsh_vk_entry *e, const dmsh_vk_module *m) {
@@ -1416,6 +1485,7 @@ static vka_shader *make_new(const vka_shlib *L, uint64_t key, int private_parent
         if (m) s->mods[DMSH_VK_MOD_BASE] = spv_module_(V.dev, L, e, m, key, &why, err, sizeof err,
             e->stage == DMSH_VK_STAGE_FS && VKA_ENV("DM_VK_FOUT_COMPS", 1) ? s->fcomp : NULL, mixed ? legacy : NULL, vin, deferred);
         if (legacy) vka_texel_bindings(legacy, e->bind_count, legacy);  // after mixed-handle recovery, which uses the sampler metadata
+        if (m && !why) img_src_scan(s, L, s->e, m);
         if (m && !why && vka_rs_on()) rs_scan(s, L, s->e, m);   // PEANUTS (350): DM_RES_SCALE: its use of the translator's scale code (below)
         if (!why && e->stage == DMSH_VK_STAGE_GS && VKA_ENV("DM_VK_GS_CLAIM", 1)) {   // memory writes: made once per primitive (vka_spv_gs_claim)
             char e2[256] = ""; s->gs_fx = gs_words(s, NULL, NULL, e2, sizeof e2);

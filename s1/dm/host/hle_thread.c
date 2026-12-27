@@ -82,7 +82,8 @@ typedef struct thr {
     uint64_t nspin, nspin_seen, spin_site; const char *spin_mod;   // Spin wait passes (dm_spin_wait; those that yield count in nyield too) and where the last one was
     uint64_t srun_svc, srun_t0, spin_ret;     // Current spin wait: nsvc at its passes, when it began, when the last pass returned
     uint64_t cpu_seen_us;                     // CPU time (µs) at the last power report (dm_thread_cpu)
-    uint64_t yrun_svc, yrun_t0, yrun_sig, yrun_sig2, poll_ret;   // Current run of yields: nsvc of the last yield, when the run began, and the caller's x19–x28 at the last two yields (a run lasts while no other SVC comes between two yields and those registers match one of the last two, thr_yield); when the last yield or short timed-out wait returned (poll_wait_begin)
+    uint64_t yrun_svc, yrun_t0, yrun_sig, yrun_sigs[4], poll_ret; unsigned yrun_nsig;   // yrun_sigs: the last distinct register signatures, newest first (yrun_match).
+    //   // Current run of yields: nsvc of the last yield, when the run began, and the caller's x19–x28 at the last two yields (a run lasts while no other SVC comes between two yields and those registers match one of the last two, thr_yield); when the last yield or short timed-out wait returned (poll_wait_begin)
     uint64_t yrun_t0_y, ychk_ns; int ychk_idle;   // yrun_t0 when thr_yield began the run (not a short timed wait); when yield_others_idle last looked and what it found
     _Atomic uint64_t ypoll_until;   // this thread waits in a run of yields (or a spin gate) until about then: yield_others_idle does not count it as busy
     uint64_t lw_sig, lw_end, lw_per[4], lw_paced; unsigned lw_n;   // the last wait of 1 ms or more at a yield: its registers, when it ended, the last periods between such waits with the same registers (lw_n of them), the run last paced (yield_wait)
@@ -1520,17 +1521,31 @@ static void yield_report(uint64_t now) {
 // With sched_yield on each such yield (about 200,000 a second) it was 108–121% of a core and 0.38–0.70 W.
 // A loop that waits at two yields comes back to the registers of the yield before last: Hades' NetworkPollThread (main+0x27aaa0) yields between its passes (w23 = 0) and once
 // in each pass's wait for the nifm request (w23 = 2,000, its retry count), and spun a host core as one that moved on at every yield
+// Whether sig is one of the run's last four distinct signatures (a loop that waits at several yields comes back to one of them); it becomes the newest. After Banana #1176
+static int yrun_match(thr_t *me, uint64_t sig, int continuing) {
+    const unsigned cap = sizeof me->yrun_sigs / sizeof me->yrun_sigs[0];
+    if (!continuing) me->yrun_nsig = 0;
+    uint64_t next = sig;
+    for (unsigned i = 0; i < me->yrun_nsig; i++) {
+        uint64_t old = me->yrun_sigs[i]; me->yrun_sigs[i] = next;
+        if (old == sig) return 1;
+        next = old;
+    }
+    if (me->yrun_nsig < cap) me->yrun_sigs[me->yrun_nsig++] = next;
+    return 0;
+}
 static void thr_yield(thr_t *me, const uint64_t *regs) {
     if (!me) { sched_yield(); return; }
     uint64_t y0 = now_ns(), sig = 0xcbf29ce484222325ull;
     for (int i = 19; i <= 28; i++) sig = (sig ^ regs[i]) * 0x100000001b3ull;
-    int moved = me->yrun_svc + 1 == me->nsvc && me->yrun_sig != sig && me->yrun_sig2 != sig;   // the loop moved on since its last two yields
+    int continuing = me->yrun_svc && me->yrun_svc + 1 == me->nsvc, known = yrun_match(me, sig, continuing);
+    int moved = continuing && !known;   // the loop moved on since its last yields
     me->nyield++; atomic_fetch_add_explicit(&g_y_n, 1, memory_order_relaxed);
-    if (me->yrun_svc + 1 != me->nsvc || moved) {   // a new run: the last one ended at the last yield's return (yield pacing learns from waits that a yield began)
+    if (!continuing || moved) {   // a new run: the last one ended at the last yield's return (yield pacing learns from waits that a yield began)
         if (me->yrun_t0 == me->yrun_t0_y && me->poll_ret >= me->yrun_t0 + YIELD_LEARN_NS) yield_learn(me, me->yrun_sig, me->poll_ret);
         me->yrun_t0 = me->yrun_t0_y = y0;
     }
-    me->yrun_svc = me->nsvc; me->yrun_sig2 = me->yrun_sig; me->yrun_sig = sig;
+    me->yrun_svc = me->nsvc; me->yrun_sig = sig;
     if (!moved) yield_wait(me, sig, y0);
     me->poll_ret = now_ns();
     atomic_store_explicit(&me->ypoll_until, !moved && me->poll_ret - me->yrun_t0 >= YIELD_IDLE_NS ? me->poll_ret + SPIN_GAP_NS : 0, memory_order_relaxed);
@@ -1569,18 +1584,27 @@ static int64_t poll_wait_begin(int64_t ns) {
     if (ns <= 0 || ns >= 20000 || dm_detclock_enabled()) return ns;
     thr_t *me = pthread_getspecific(g_keythr); if (!me) return ns;
     uint64_t now = now_ns();
-    if (me->yrun_svc + 1 != me->nsvc || now - me->poll_ret > SPIN_GAP_NS) me->yrun_t0 = now;   // a new run
+    if (!me->yrun_svc || me->yrun_svc + 1 != me->nsvc || now - me->poll_ret > SPIN_GAP_NS) { me->yrun_t0 = now; me->yrun_nsig = 0; }   // a new run
     me->yrun_svc = me->nsvc;
     uint64_t bo = yield_backoff_ns(now - me->yrun_t0);
     if (bo <= (uint64_t)ns) return ns;
     me->nyield++; me->nbackoff++;   // counted as a yield that backed off (the power line)
     return (int64_t)bo;
 }
-// After the wait (ns: the guest's timeout): a signalled wait ends the run, the loop moves on
+// After the wait (ns: the guest's timeout): a signalled wait ends the run, the loop moves on.
+// Zero-timeout waits (WaitForAddress, WaitSynchronization, WaitProcessWideKeyAtomic with timeout 0) return R_TIMEOUT immediately without entering g_wait;
+// a tight loop of them (for example LucaSystem's TimedWaitLightEvent(0) polling at millions of SVCs/s, #4001) backs off here after the 2 ms threshold.
 static void poll_wait_end(int64_t ns, int64_t r) {
-    if (ns <= 0 || ns >= 20000 || dm_detclock_enabled()) return;
+    if (ns < 0 || ns >= 20000 || dm_detclock_enabled()) return;
     thr_t *me = pthread_getspecific(g_keythr); if (!me) return;
-    if (r == R_TIMEOUT) me->poll_ret = now_ns(); else me->yrun_svc = 0;
+    if (r != R_TIMEOUT) { me->yrun_svc = 0; return; }
+    if (ns > 0) { me->poll_ret = now_ns(); return; }
+    uint64_t now = now_ns();
+    if (me->yrun_svc + 1 != me->nsvc || now < me->poll_ret || now - me->poll_ret > SPIN_GAP_NS) me->yrun_t0 = now;
+    me->yrun_svc = me->nsvc;
+    uint64_t bo = yield_backoff_ns(now - me->yrun_t0);
+    if (bo) { me->nyield++; yield_sleep(me, bo); }
+    me->poll_ret = now_ns();
 }
 // The threads that yielded or passed through spin waits most since the last call (the power line every 300 frames, hle_nvn.c): "handle name N (back-off sleeps M)", at most two,
 // N the yields (spin wait passes that yielded among them), with the spin wait passes and the last one's site ("; spin passes K, last at main+0x…")
@@ -1644,7 +1668,9 @@ void dm_guest_sleep_ns(int64_t ns) {
         return;
     }
     thr_t *me = pthread_getspecific(g_keythr); if (me) { me->sleeping = 1; handoff_notify_unlocked(me); }
-    sleep_precise(now_ns() + (uint64_t)ns);
+    // sleep_precise returns within 20 us of its deadline, so a 20 us sleep never parked the thread
+    if (ns < 100000) { struct timespec ts = {0, (long)ns}; nanosleep(&ts, NULL); }
+    else sleep_precise(now_ns() + (uint64_t)ns);
     if (me) me->sleeping = 0;
 }
 // PEANUTS begin: each thread's last eight synchronisation SVCs, for the state dump (svc_thread_dump): what it was called with, what it returned, when, how long it
@@ -1721,7 +1747,19 @@ static int svc_thread_impl(int num, uint64_t *regs) {
         // A sleep, and YieldToAnyThread (-2), which takes the thread off its core so that lower-priority threads run there, end its part in a handoff;
         // the other yields (0, -1) pass the core only to threads of its own priority or higher
         if (ns > 0 || ns == -2) { thr_t *me = pthread_getspecific(g_keythr); if (me && (me->nhand || atomic_load(&me->wake_by))) { pthread_mutex_lock(&G); hand_leave(me); pthread_mutex_unlock(&G); } }   // PEANUTS: also clear wake_by (#299)
-        if ((ns > 0 && dm_detclock_enabled()) || ns >= 20000) { uint64_t t0 = now_ns(); dm_guest_sleep_ns(ns); thr_t *me = pthread_getspecific(g_keythr); if (me) me->gsl_ns += now_ns() - t0; }
+        if ((ns > 0 && dm_detclock_enabled()) || ns >= 20000) {
+            uint64_t t0 = now_ns(); thr_t *me = pthread_getspecific(g_keythr);
+            yield_backoff_init();   // sets g_yb_cap
+            int poll = me && ns < g_yb_cap && !dm_detclock_enabled();
+            if (poll) {   // a short sleep repeated with little work between is a poll: a step of the run of yields, as a short timed wait is (poll_wait_begin)
+                if (!me->yrun_svc || me->yrun_svc + 1 != me->nsvc || t0 - me->poll_ret > SPIN_GAP_NS) { me->yrun_t0 = t0; me->yrun_nsig = 0; }
+                me->yrun_svc = me->nsvc;
+                uint64_t bo = yield_backoff_ns(t0 - me->yrun_t0);
+                if (bo > (uint64_t)ns) { ns = (int64_t)bo; me->nyield++; me->nbackoff++; }
+            }
+            dm_guest_sleep_ns(ns);
+            if (me) { uint64_t end = now_ns(); me->gsl_ns += end - t0; if (poll) me->poll_ret = end; }
+        }
         // Yield (0 / -1 / -2), and sleeps shorter than 20 µs, which sleep_precise would return from at once: Super Mario Galaxy's Hagi polls with SleepThread(100 ns) (main+0x517c),
         // which kept a core at 100% (1.4 billion calls in 200 s); as yields they get the back-off below.
         // Count and time of the main thread's yields are recorded: a render task graph's "wait for everything to finish" is often pure polling + yield; measure how much of a frame it takes

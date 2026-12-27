@@ -269,8 +269,18 @@ class MarioKartWorldOptional(unittest.TestCase):
     def test_profile(self):
         d = REPO / 'dm/games/0400C3F00006E000'
         g = Profile('main', {}); g.dir = d
-        self.assertEqual(pa.optional_keys(g), {'797e77c2ec4341c5'})
+        self.assertIn('797e77c2ec4341c5', pa.optional_keys(g))
         self.assertLessEqual(pa.optional_keys(g), pa.map_keys(d / 'shader_map.tsv'))
+
+    def test_own_shaders_of_1_0_0(self):
+        # 1.0.0's own shaders (111 rows after 1.8.0's), lost once when the tables were taken from another tree: the scene went black. An import must keep them
+        d = REPO / 'dm/games/0400C3F00006E000'
+        g = Profile('main', {}); g.dir = d
+        only = {l.split('\t')[0] for l in (d / 'shader_optional.tsv').read_text().splitlines() if l.endswith('\t1.0.0 only')}
+        self.assertEqual(len(only), 111); self.assertLessEqual(only, pa.map_keys(d / 'shader_map.tsv'))
+        facts = {l.split('\t')[0] for l in (d / 'shader_facts.tsv').read_text().splitlines()}
+        compute = {c[3] for c in (l.split('\t') for l in (d / 'shader_map.tsv').read_text().splitlines()) if len(c) > 4 and c[2] == 'compute'}
+        self.assertLessEqual(compute, facts)   # no compute shader without its workgroup
 
 
 class SplitForwardsJobs(unittest.TestCase):

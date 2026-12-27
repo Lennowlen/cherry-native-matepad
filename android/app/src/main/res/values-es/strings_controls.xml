@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Controls: turbo, macros, toggles, the inverted right stick -->
+<resources>
+    <string name="ctl_turbo_hold">Pulsado mientras lo mantienes (predeterminado)</string>
+    <string name="ctl_turbo_toggle">Queda pulsado hasta que lo toques de nuevo</string>
+    <string name="ctl_turbo_off">Turbo: pulsa una y otra vez</string>
+    <string name="ctl_turbo_held">Turbo: %1$d pulsaciones en %2$d s mientras lo mantienes</string>
+    <string name="ctl_turbo_tapped">Turbo: %1$d pulsaciones en %2$d s hasta que lo toques de nuevo</string>
+    <string name="ctl_macro_off">Macro: un toque pulsa varios botones en orden</string>
+    <string name="ctl_macro_on">Macro: un toque ejecuta los pasos (%1$d)</string>
+    <string name="ctl_how">%1$s: cómo pulsa</string>
+    <string name="ctl_turbo_tap">Toca para empezar y otra vez para parar (sin mantener)</string>
+    <string name="ctl_turbo_press">Turbo: pulsar</string>
+    <string name="ctl_turbo_times">veces en</string>
+    <string name="ctl_turbo_s">s</string>
+    <string name="ctl_full">No cabe: la pantalla admite como máximo %1$d botones, sticks y crucetas, y cada botón que pulsa un turbo o una macro también cuenta</string>
+    <string name="ctl_step_hold">%1$d.  %2$s:  mantener %3$d ms</string>
+    <string name="ctl_step_wait">%1$d.  %2$s:  mantener %3$d ms y esperar %4$d ms</string>
+    <string name="ctl_macro_title">Macro: toca un paso para cambiarlo</string>
+    <string name="ctl_step_add">Añadir paso</string>
+    <string name="ctl_step_presses">El paso %1$d pulsa</string>
+    <string name="ctl_step_name">Paso %1$d: %2$s</string>
+    <string name="ctl_step_for">Mantener el botón</string>
+    <string name="ctl_step_pause">Esperar antes del siguiente paso</string>
+    <string name="ctl_step_note">1000 ms es 1 segundo. Si el juego pierde una pulsación, alarga el tiempo de mantener o de esperar.</string>
+    <string name="ctl_presses">Pulsa</string>
+    <string name="ctl_remove">Quitar</string>
+    <string name="ctl_none">Ninguna</string>
+    <string name="ctl_mode">Modo</string>
+    <string name="ctl_inv_ud">Invertir stick derecho: arriba / abajo</string>
+    <string name="ctl_inv_ud_s">Hacia arriba mira hacia abajo en los juegos</string>
+    <string name="ctl_inv_lr">Invertir stick derecho: izquierda / derecha</string>
+    <string name="ctl_inv_lr_s">Hacia la izquierda mira hacia la derecha en los juegos</string>
+    <string name="ctl_inverted">. Stick derecho invertido</string>
+    <!-- Frame generation's generator (Lsfg.rows) -->
+    <string name="fg_zerofg">ZeroFG (incluido)</string>
+    <string name="fg_lsfg">LSFG (necesita tu Lossless.dll)</string>
+    <string name="fg_zerofg_note">ZeroFG viene incluido y no necesita ningún archivo.</string>
+</resources>

@@ -3,7 +3,7 @@ package dev.peanuts.touch;
 /**
  * When the on-screen controls show (Settings › On-screen controller › Show and Hide after no touch), without any View: Auto hides them at the first input from
  * a real controller and brings them back when the last controller disconnects, or at once when a finger touches the screen (that touch counts: it presses
- * what it lands on; the controller's next input hides them again); On keeps them with a controller; Off never shows them. Hide after no touch hides
+ * what it lands on; the controller's next input hides them again, or PAD_AGAIN_MS without a touch while it stays connected); On keeps them with a controller; Off never shows them. Hide after no touch hides
  * them in Auto and On once no finger touched the screen for its time (never while a finger is down), and the next touch only brings them back.
  * Pure Java: checked on the JVM (AutoHideJvmTest).
  */
@@ -12,20 +12,31 @@ public final class AutoHide {
     /** Hide after no touch's choices, in seconds (0: Off) */
     public static final int[] AFTER = {0, 5, 10, 30};
 
-    private boolean padUsed, idle;
+    /** Shown by a touch while a controller is connected: hidden again after this long without another (Cherry: an accidental touch left them there) */
+    public static final long PAD_AGAIN_MS = 5000;
+
+    private boolean padUsed, idle, over;   // over: a touch brought them back over a controller
     private long last;
     private int down;   // fingers on the screen
 
     /** Input from a real controller (a button, or a stick pushed past half): Auto hides the controls */
-    public void padInput() { padUsed = true; }
+    public void padInput() { padUsed = true; over = false; }
     /** The last controller disconnected: Auto shows them again */
-    public void padsGone() { padUsed = false; }
+    public void padsGone() { padUsed = false; over = false; }
+    /** Shown by a touch over a controller that is still connected */
+    public boolean overPad() { return over; }
+    /** Whether Auto hides them for the controller again: PAD_AGAIN_MS without a touch and no finger down. True only at the change */
+    public boolean padAgain(int mode, long now) {
+        if (mode != AUTO || !over || down > 0 || now - last < PAD_AGAIN_MS) return false;
+        padInput();
+        return true;
+    }
     public boolean padUsed() { return padUsed; }
     /** A finger down in this mode: true when it brings the controls back (Auto, hidden by a controller's input), and the touch goes on as any (it presses what it
      *  lands on). A handheld's own controller (the AYN Thor's) never disconnects, so without this they stayed hidden for good after one brush of it */
     public boolean touchAfterPad(int mode) {
         if (mode != AUTO || !padUsed) return false;
-        padUsed = false;
+        padUsed = false; over = true;
         return true;
     }
     /** Hidden after no touch, until the next touch */

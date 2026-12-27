@@ -60,6 +60,9 @@ def branch = providers.gradleProperty('nxBranch').getOrElse(gitOut(['rev-parse',
 def dirty = providers.gradleProperty('nxDirty').isPresent() ? (providers.gradleProperty('nxDirty').get() == 'true' ? '+dirty' : '') : (gitOut(['status', '--porcelain', '--untracked-files=no']) ? '+dirty' : '')
 // Lossless Scaling frame generation (GPL-3.0-or-later, dm/gfx/vk_android/lsfg): in by default, which makes the APK GPL-3.0-or-later; -PnxLsfg=false builds without it (the packer's libdmsh_xlate.so is GPL-3.0-or-later too: android/NOTICE.md)
 def nxLsfg = nxFlavor != 'legacy' && providers.gradleProperty('nxLsfg').getOrElse('true') != 'false'   // Legacy: no frame generation (weak GPUs, Vulkan 1.3 only)
+// ZeroFG frame generation (dm/third_party/zerofg, Apache-2.0): in by default, the generator that needs no Lossless.dll; -PnxZerofg=false builds without it. It uses LSFG's
+// pacer, so a build without LSFG (Legacy too) has neither (android/host/CMakeLists.txt)
+def nxZerofg = nxLsfg && providers.gradleProperty('nxZerofg').getOrElse('true') != 'false'
 // Preparing the game on the phone (android/ONDEVICE.md): "+ Add game" on a dump without a usable pack offers Prepare, which runs PackService (a foreground service
 // in :pack) with the embedded packer: CPython 3.14 with the repository's tools, the translator (libdmsh_xlate.so) and SPIRV-Tools (libSPIRV-Tools-shared.so). Part of
 // every APK (test and play). -PnxPackStage=<android/ondevice/build.sh work dir>/stage (or NX_PACK_STAGE) names the native side's stage; -PnxPackEngine=fake builds a
@@ -96,7 +99,13 @@ def shaderKeysOf = { String game ->
 }
 def shaderTotalOf = { String game -> shaderKeysOf(game).size() }
 def nxRewriter = { def m = (new File(repo, 'scripts/pack_android.py').text =~ /(?m)^REWRITER = \(([^)]*)\)/); if (!m.find()) throw new GradleException('scripts/pack_android.py has no REWRITER tuple'); (m.group(1) =~ /'([^']+)'/).collect { it[1] }.join(' ') }()
-def shaderInputsOf = { String game -> try { def r = providers.exec { commandLine('python3', new File(repo, 'dm/gfx/tools/dmsh_chain.py').path, '--inputs'); environment('DM_GAME', game); ignoreExitValue = true }.standardOutput.asText.get().trim(); r ==~ /[0-9a-f]{12}/ ? r : 'unknown' } catch (Exception e) { 'unknown' } }
+def shaderInputsOf = { String game ->
+    def vk = tsvRows(game, 'guest_vulkan')   // a game that draws with its own Vulkan (Mewgenics; s1.gradle has the same for Switch 1): no NVN shaders, locked to its main build
+    if (!vk.isEmpty()) {
+        if (vk.size() != 1 || vk[0].size() < 2 || vk[0].drop(1).any { !(it ==~ /[0-9a-f]{32}/) }) throw new GradleException("$game: guest_vulkan requires main build IDs")
+        return 'vulkan:' + vk[0].drop(1).join(',')
+    }
+    try { def r = providers.exec { commandLine('python3', new File(repo, 'dm/gfx/tools/dmsh_chain.py').path, '--inputs'); environment('DM_GAME', game); ignoreExitValue = true }.standardOutput.asText.get().trim(); r ==~ /[0-9a-f]{12}/ ? r : 'unknown' } catch (Exception e) { 'unknown' } }
 // The games' profiles as the launcher reads them (Profile.java): one line per game, tab-separated: title ID, name, the shader count Prepare translates (shaderTotalOf:
 // vk_android_build.py's total), the shader inputs digest (dmsh_chain.py --inputs: a pack's library is current only when its stamp
 // shaders/v-<V>/inputs.tsv names it, as pack_android.py's library_current asks; "unknown" without a Python 3 at build time: the launcher then checks the library's path
@@ -260,7 +269,8 @@ def aspectsOf = { String game -> tsvRows(game, 'aspect').findAll { it.size() > 1
 def cheatsOf = { String game -> tsvRows(game, 'cheats').isEmpty() ? '' : '1' }
 def timeOfDayOf = { String game -> tsvRows(game, 'time_of_day').any { it.size() > 1 && it[1].trim() == '1' } ? '1' : '' }   // the Game tab's Time of day row only for profiles whose day/night cycle follows the user clock
 def modsOf = { String game -> tsvRows(game, 'mods').any { it.size() > 1 && it[1].trim() == '1' } ? '1' : '' }   // Game settings › Mods (folders of replacement files over the RomFS; Mods.java)
-def nxProfiles = (nxS2 ? nxGames : []).collect { g -> [g, nameOf(g).replaceAll(/[\t\n\\"]/, ' '), shaderTotalOf(g), shaderInputsOf(g), buildsOf(g), reqsOf(g), statusOf(g), deltaOf(g), stampOf(g), resolutionOf(g), romfsChecksOf(g), gpuTsOf(g), windowOf(g), decoupleOf(g), drsOf(g), fpsLimitOf(g), dlssOf(g), presentOnlyOf(g), stepsOf(g), tsvRows(g, 'mesh_vegetation_cut').isEmpty() ? '' : '1', optionsOf(g), sceneOf(g), presetsOf(g), skipLayersOf(g), recommendOf(g), variantsOf(g), presetFromOf(g), linkPlayOf(g), aspectsOf(g), timeOfDayOf(g), cheatsOf(g), modsOf(g), displayModesOf(g)].join('\\t') }.join('\\n')
+def highRateOf = { String game -> tsvRows(game, 'guest_vk').any { it.size() > 1 && it[1].trim().split(/\s+/).contains('high_rate') } ? '1' : '' }   // game.tsv guest_vk high_rate: the frame limit list adds 120 and 90 where the display has them
+def nxProfiles = (nxS2 ? nxGames : []).collect { g -> [g, nameOf(g).replaceAll(/[\t\n\\"]/, ' '), shaderTotalOf(g), shaderInputsOf(g), buildsOf(g), reqsOf(g), statusOf(g), deltaOf(g), stampOf(g), resolutionOf(g), romfsChecksOf(g), gpuTsOf(g), windowOf(g), decoupleOf(g), drsOf(g), fpsLimitOf(g), dlssOf(g), presentOnlyOf(g), stepsOf(g), tsvRows(g, 'mesh_vegetation_cut').isEmpty() ? '' : '1', optionsOf(g), sceneOf(g), presetsOf(g), skipLayersOf(g), recommendOf(g), variantsOf(g), presetFromOf(g), linkPlayOf(g), aspectsOf(g), timeOfDayOf(g), cheatsOf(g), modsOf(g), displayModesOf(g), highRateOf(g)].join('\\t') }.join('\\n')
 def lockOf = { String key -> def f = new File(repo, 'dm/gfx/tools/dmsh_chain.lock'); f.isFile() ? (f.readLines().find { it.startsWith(key + '\t') }?.split('\t')?.getAt(1) ?: 'unknown') : 'unknown' }
 
 android {
@@ -286,6 +296,7 @@ android {
         buildConfigField 'String', 'NX_DIRTY', "\"${commit ? dirty : ''}\""
         buildConfigField 'String', 'NX_RELEASE_KIND', "\"${nxVersion.endsWith('-preview') ? 'preview' : nxReleaseKind}\""
         buildConfigField 'boolean', 'NX_LSFG', "$nxLsfg"
+        buildConfigField 'boolean', 'NX_ZEROFG', "$nxZerofg"
         buildConfigField 'int', 'NX_MIN_SDK', "$nxMinSdk"
         // The play app and the release behave alike (saves/<id>, the user's build tag, no test switches); every other app is a test app
         buildConfigField 'boolean', 'NX_PLAY', "${nxPlay || nxLive}"
@@ -322,7 +333,7 @@ android {
         buildConfigField 'String', 'NX_REWRITER', "\"$nxRewriter\""
         externalNativeBuild {
             cmake {
-                arguments "-DNX_GAMES=${nxGames.join(',')}", '-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON', "-DNX_LSFG=${nxLsfg ? 'ON' : 'OFF'}", "-DNX_VK_MALI=${nxFlavor == 'mali' ? 'ON' : 'OFF'}"
+                arguments "-DNX_GAMES=${nxGames.join(',')}", '-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON', "-DNX_LSFG=${nxLsfg ? 'ON' : 'OFF'}", "-DNX_ZEROFG=${nxZerofg ? 'ON' : 'OFF'}", "-DNX_VK_MALI=${nxFlavor == 'mali' ? 'ON' : 'OFF'}"
                 // a host and its shim per game, then the custom GPU drivers' loader and hooks (DM_VK_DRIVER). Legacy: only the loader and hooks (no Switch 2 host)
                 targets(*((nxS2 ? nxGames : []).collectMany { ["nxhost_$it".toString(), "nxlaunch_$it".toString()] } + ['nxadreno', 'hook_impl', 'main_hook', 'dmspvopt']))   // 297 S1: the Switch 1 importer is libnximport_s1.so (s1.gradle)
             }
@@ -388,6 +399,7 @@ tasks.named('preBuild') { dependsOn nxAdvanced }
 def nxNotices = tasks.register('nxNoticeAssets', Sync) {
     from(new File(repo, 'android')) { include 'NOTICE.md' }
     from(repo) { include 'NOTICE' }
+    from(new File(repo, 'dm/third_party/zerofg')) { include 'LICENSE'; rename { 'zerofg-Apache-2.0.txt' } }   // ZeroFG's licence text goes with the APK
     into layout.buildDirectory.dir('generated/nxnotices/assets/notices')
 }
 android.sourceSets.main.assets.srcDir(layout.buildDirectory.dir('generated/nxnotices/assets'))

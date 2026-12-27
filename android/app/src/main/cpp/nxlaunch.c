@@ -42,6 +42,8 @@ void nxhost_env_changed(void);
 #pragma weak nxhost_input_touch
 #pragma weak nxhost_input_touch2
 #pragma weak nxhost_touch_tune
+#pragma weak nxhost_touch_invert
+#pragma weak nxhost_input_device_setup
 // Wave 4: declared here too, so a host header without them (Cherry's Switch 2 engine) still builds; the S1 host's input_android.h has the same
 __attribute__((visibility("default"))) void nxhost_input_touch2(int action, int id, float x, float y, float size);
 __attribute__((visibility("default"))) void nxhost_touch_tune(int pair, int diagonal, bool dpad_slide, int method, int contact);
@@ -380,6 +382,11 @@ JNIEXPORT jint JNICALL Java_dev_nxnative_android_Native_deviceAdded(JNIEnv *env,
     char *n = name ? jstr(env, name) : NULL; int p = nxhost_input_device_added(device, n, labelled); free(n); return p;
 }
 JNIEXPORT void JNICALL Java_dev_nxnative_android_Native_deviceRemoved(JNIEnv *env, jclass cls, jint device) { (void)env; (void)cls; if (nxhost_input_device_removed) nxhost_input_device_removed(device); }
+// One controller's own setup (the Controllers page): button map, dead zones, ranges, the right stick's inverted axes
+JNIEXPORT void JNICALL Java_dev_nxnative_android_Native_deviceSetup(JNIEnv *env, jclass cls, jint device, jstring map, jfloat dzl, jfloat dzr, jfloat rl, jfloat rr, jint inv) {
+    (void)cls; if (!nxhost_input_device_setup) return;
+    char *m = map ? jstr(env, map) : NULL; nxhost_input_device_setup(device, m, dzl, dzr, rl, rr, inv); free(m);
+}
 JNIEXPORT jboolean JNICALL Java_dev_nxnative_android_Native_key(JNIEnv *env, jclass cls, jint device, jint keycode, jboolean down) {
     (void)env; (void)cls; return nxhost_input_key ? nxhost_input_key(device, keycode, down) : JNI_FALSE;
 }
@@ -402,6 +409,9 @@ JNIEXPORT void JNICALL Java_dev_nxnative_android_Native_touch2(JNIEnv *env, jcla
 // How the on-screen controls feel (input_android.h); an older host keeps its own
 JNIEXPORT void JNICALL Java_dev_nxnative_android_Native_touchTune(JNIEnv *env, jclass cls, jint pair, jint diagonal, jboolean dpadSlide, jint method, jint contact) {
     (void)env; (void)cls; if (nxhost_touch_tune) nxhost_touch_tune(pair, diagonal, dpadSlide, method, contact);
+}
+JNIEXPORT void JNICALL Java_dev_nxnative_android_Native_touchInvert(JNIEnv *env, jclass cls, jint bits) {
+    (void)env; (void)cls; if (nxhost_touch_invert) nxhost_touch_invert(bits);
 }
 JNIEXPORT void JNICALL Java_dev_nxnative_android_Native_touchLayout(JNIEnv *env, jclass cls, jfloat vw, jfloat vh, jfloat px, jfloat py, jfloat pw, jfloat ph) {
     (void)env; (void)cls; if (nxhost_touch_layout) nxhost_touch_layout(vw, vh, px, py, pw, ph);
@@ -478,6 +488,19 @@ JNIEXPORT void JNICALL Java_dev_nxnative_android_Native_frameGenSet(JNIEnv *env,
 }
 JNIEXPORT void JNICALL Java_dev_nxnative_android_Native_frameGenQuality(JNIEnv *env, jclass cls, jboolean quality) {
     (void)env; (void)cls; if (nxhost_framegen_quality) nxhost_framegen_quality(quality);
+}
+// The frame generator (nxhost_framegen_backend / _set): the one running, "" for none or a host that names none; and the in-game panel's choice, taken at the next frame
+#pragma weak nxhost_framegen_backend
+const char *nxhost_framegen_backend(void);
+#pragma weak nxhost_framegen_backend_set
+void nxhost_framegen_backend_set(const char *name);
+JNIEXPORT jstring JNICALL Java_dev_nxnative_android_Native_frameGenBackend(JNIEnv *env, jclass cls) {
+    (void)cls; return (*env)->NewStringUTF(env, nxhost_framegen_backend ? nxhost_framegen_backend() : "");
+}
+JNIEXPORT void JNICALL Java_dev_nxnative_android_Native_frameGenBackendSet(JNIEnv *env, jclass cls, jstring name) {
+    (void)cls; if (!nxhost_framegen_backend_set || !name) return;
+    const char *s = (*env)->GetStringUTFChars(env, name, NULL);
+    if (s) { nxhost_framegen_backend_set(s); (*env)->ReleaseStringUTFChars(env, name, s); }
 }
 JNIEXPORT jstring JNICALL Java_dev_nxnative_android_Native_frameGenStatus(JNIEnv *env, jclass cls) {
     (void)cls; char buf[300], out[320];

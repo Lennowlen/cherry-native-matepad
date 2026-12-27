@@ -70,7 +70,7 @@ Free storage: a game needs room for its shaders and pack, about 1.3× the size o
 
 ## Supported games
 
-- **Switch 1:** 222 games. 202 come from our library (Peanuts Native's profiles plus our own fixes); the 20 listed first came from Banana Native in 351 and have not been tested in Cherry yet.
+- **Switch 1:** 229 games. 202 come from our library (Peanuts Native's profiles plus our own fixes); the 28 listed first are newer (8 in 1.2.1, 20 in 351) and have not been tested in Cherry yet.
 - **Switch 2:** the games under *Switch 2* are supported and tested on Android phones.
 - **Switch 2, tested with problems:** games players ran on Android that do not look or run right yet.
 - **Switch 2, experimental:** more Switch 2 games are in the app, with no report of them starting on Android yet. They are listed under
@@ -96,7 +96,7 @@ Free storage: a game needs room for its shaders and pack, about 1.3× the size o
 | Nintendo Switch 2 Welcome Tour | `040057C02159A000` | v262144 |
 | Kirby Air Riders | `040077201BE50000` | v458752 |
 | The Duskbloods Network Test (not playable yet) | `0400D1D02399A000` | v0 |
-| Splatoon Raiders (not playable yet) | `0400380020056000` | update 65536 |
+| Splatoon Raiders (runs; some dialog text is missing, the rewards page is slow) | `0400380020056000` | update 65536 |
 
 ### Switch 2, tested on Android by players (with problems)
 
@@ -106,10 +106,10 @@ These left the experimental list: the developer or a player ran them on an Andro
 |---|---|---|---|---|
 | Resident Evil 4 | `0400569027BF4000` | v131072 | Runs, gameplay reached. The scene is still far too dark and some GPUs stop on a hang | the developer, [DrMarte-67](https://github.com/DrMarte-67) |
 | ELDEN RING Tarnished Edition | `0400F5802371E000` | v0 (1.0.1) | Tested on a Snapdragon phone. Has its own settings page, from Elden Native | the developer |
-| The Witcher 3: Wild Hunt — Nintendo Switch 2 Edition | `040012F028BC2000` | v0 (5.01) | Runs, gameplay reached (about 10 fps). HUD, text and minimap are right; lighting is wrong (black and white scene) | the developer |
+| The Witcher 3: Wild Hunt — Nintendo Switch 2 Edition | `040012F028BC2000` | v0 (5.01) | Runs with the right picture since 1.2.1, about 26 to 30 fps on a Snapdragon 8 Elite. Plants still shimmer while the camera moves, and heat lowers the frame rate | the developer, [Drik0](https://github.com/Drik0) |
 | Xenoblade Chronicles: Definitive Edition – Nintendo Switch 2 Edition | `0400FF500E34A001` | v0 (2.0.0) | Crashed at start on 349. Fixed in 351, waiting for a new test | [halasik3](https://github.com/halasik3) |
 | PRAGMATA | `0400C76024710000` | v196608 | Crashed at start on 349. Fixed in 351, waiting for a new test | [xxxnas](https://github.com/xxxnas), [dazziboo-ctrl](https://github.com/dazziboo-ctrl), [viva-dany-lgtm](https://github.com/viva-dany-lgtm) |
-| Stellar Blade Complete Edition | `0400341027E14000` | v0 (1.0.0) | Crashed at start on 349. The 351 memory fix may help, not confirmed | [dazziboo-ctrl](https://github.com/dazziboo-ctrl) |
+| Stellar Blade Complete Edition | `0400341027E14000` | v0 (1.0.0) | Prepare stopped on 352. Fixed in the code in 1.2.1, waiting for a new test | [dazziboo-ctrl](https://github.com/dazziboo-ctrl) |
 
 ### Switch 2, experimental (not confirmed on Android)
 
@@ -147,11 +147,41 @@ These games are in the APK, but we have no report of them starting on Android ye
 | Overcooked! 2 - Nintendo Switch 2 Edition | `04006FD0080B2001` | v0 |
 | Super Mario Odyssey - Nintendo Switch 2 Edition | `0400000000010000` | v0 |
 | Super Mario Party Jamboree - Nintendo Switch 2 Edition + Jamboree TV | `0400965017338001` | v458752 |
+| DAVE THE DIVER – Nintendo Switch 2 Edition | `040097F018538001` | v0 (1.0.5), new in 1.2.1 |
+| DYNASTY WARRIORS: ORIGINS | `0400617024E42000` | v0 (1.0.6), new in 1.2.1 |
+| EA SPORTS FC 26 | `0400C460219B2000` | v0, new in 1.2.1 |
+| EA SPORTS FC 27 | `0400CE0025D42000` | v0, new in 1.2.1 |
+| Fallout 4 Anniversary Edition | `0400B7A02454A000` | v0 (1.11.290), new in 1.2.1 |
+| FINAL FANTASY VII REBIRTH | `04008BE0262BC000` | v0 (1.0.3), new in 1.2.1 |
+| FINAL FANTASY VII REMAKE INTERGRADE | `040093D0233B0000` | v0 (1.0.1), new in 1.2.1 |
+| Harvest Moon: Echoes of Teradea – Nintendo Switch 2 Edition | `0400839022642001` | v0 (1.1.0), new in 1.2.1 |
+| High On Life 2 | `0400410024C4E000` | v0 (1.0.9), new in 1.2.1 |
+| HITMAN World of Assassination – Signature Edition | `04006CC0223D2000` | v0 (1.0.12), new in 1.2.1 |
+| Metroid Prime 4: Beyond – Nintendo Switch 2 Edition | `040019A01E2F2001` | v0 (1.1.0), new in 1.2.1 |
+| Mewgenics | `04009B802881A000` | v0 (1.1.21220), new in 1.2.1 |
+| Mina the Hollower – Nintendo Switch 2 Edition | `0400DCD01F306000` | v0 (1.0.5), new in 1.2.1 |
+| RAIDOU Remastered: The Mystery of the Soulless Army | `04003FB022F4E000` | v0 (1.11), new in 1.2.1 |
+| SnowRunner | `0400B3E026C64000` | v0 (1.45.1), new in 1.2.1 |
+| Sonic Racing: CrossWorlds – Nintendo Switch 2 Edition | `04006E001823C001` | v0 (2.01), new in 1.2.1 |
+| Starsand Island | `0400C3F0272EE000` | v524288, new in 1.2.1 |
+| STREET FIGHTER 6 | `040078001CCF6000` | v0 (1.0.17), new in 1.2.1 |
+| Super Meat Boy 3D | `040062C02722A000` | v0 (1.5.3), new in 1.2.1 |
+| Wo Long: Fallen Dynasty Complete Edition | `04009360204A8000` | v0 (1.0.1), new in 1.2.1 |
+| Yakuza 0 Director's Cut | `0400BBB020FF0000` | v0 (1.15), new in 1.2.1 |
+| Yakuza Kiwami | `0400F65024266000` | v0 (2.12), new in 1.2.1 |
 
-### Switch 1 (from Peanuts Native 0.2.2.1 and Banana Native, 222 games)
+### Switch 1 (from Peanuts Native 0.2.3 and Banana Native, 229 games)
 
 | Game | Title ID | Game update |
 |---|---|---|
+| Constance | `010030B01DC52000` | v131072 (1.1.2), new in 1.2.1, not tested in Cherry |
+| Dreadout | `01000B202041A000` | v131072 (1.0.3), new in 1.2.1, not tested in Cherry |
+| Moomin: Midsummer Madness | `010009E0263CA000` | v262144 (1.0.4), new in 1.2.1, not tested in Cherry |
+| Ni no Kuni II: Revenant Kingdom | `0100BE7013E06000` | v65536 (1.10), new in 1.2.1, not tested in Cherry |
+| Sifu | `01007B5017A12000` | v393216 (experimental), new in 1.2.1, not tested in Cherry |
+| SIGNALIS | `0100307018934000` | v262144 (1.4), new in 1.2.1, not tested in Cherry |
+| Slots & Daggers | `0100A23026CF6000` | v131072 (1.0.2), new in 1.2.1, not tested in Cherry |
+| Woodo | `01001B90277BE000` | v131072 (1.1), new in 1.2.1, not tested in Cherry |
 | Apollo Justice: Ace Attorney Trilogy | `010020D01B890000` | v65536 (new in 351, not tested in Cherry) |
 | Bloodstained: Curse of the Moon 2 | `01004680124E6000` | v327680 (new in 351, not tested in Cherry) |
 | Cytus α | `010063100B2C2000` | v393216 (new in 351, not tested in Cherry) |
@@ -376,12 +406,13 @@ These games are in the APK, but we have no report of them starting on Android ye
 
 The app tells you if your dump is another version.
 
-## Help wanted: RE Engine games and The Witcher 3
+## Help wanted: RE Engine games
 
-Resident Evil 4 (and probably other Capcom games on the RE Engine) and The Witcher 3 start and reach gameplay, but their picture is still wrong and **we have not solved it**. If you know Vulkan, NVN or these engines, please take a look:
+Resident Evil 4 (and probably other Capcom games on the RE Engine) starts and reaches gameplay, but its picture is still wrong and **we have not solved it**. If you know Vulkan, NVN or this engine, please take a look:
 
 - **Resident Evil 4:** the scene is almost black. The G-buffer's albedo is mostly black, and the material block its shaders point to is never filled: it reads zeros. It depends on the view: facing one way the albedo is right. Indirect culling and the pipelines were ruled out.
-- **The Witcher 3:** HUD, text and minimap are right, but the 3D scene is only black and blown-out white, and vertices sometimes explode. The shaders and texture layouts were checked against the game's own files; lighting / exposure is the main suspect.
+
+The Witcher 3 was on this list until 352. Its picture is right now, thanks to [Drik0](https://github.com/Drik0)'s pull requests.
 
 Ideas, logs, captures and pull requests are welcome in the [issues](https://github.com/skoghostz/cherry-native/issues).
 
@@ -397,6 +428,9 @@ Cherry Native exists thanks to these projects and the people behind them:
 - **[nxnative](https://github.com/seedds/nxnative)** by seedds: the base both projects are built on, and everything it credits. Its Switch 2 profiles and The Witcher 3's shader-cache readers are in Cherry too.
 - **[Elden Native](https://github.com/0xm3trix/elden-native)** by 0xm3trix: ELDEN RING's settings and fixes, and the tessellation modes every Switch 2 game uses.
 - **[DroidPlay Core](https://github.com/enjoyerofslop/droidplay-core)** by enjoyerofslop and its contributors: mesh shaders on GPUs with 16-lane subgroups.
+- **[ZeroFG](https://github.com/ZeroFGLabs/ZeroFG)** by hy300leosquizz and its contributors: frame generation without Lossless Scaling.
+- **[Evenwake](https://github.com/Royal-Leiru/evenwake)** by Royal-Leiru: the optional Ocarina of Time performance settings (GPL-3.0).
+- **[banana-native-android-fixes](https://github.com/mrsnicoleahall/banana-native-android-fixes)** by mrsnicoleahall: Switch 2 shader translator fixes.
 - **[nx-cheats-db](https://github.com/sthetix/nx-cheats-db)** by sthetix and HamletDuFromage's cheat database, and [GameBanana](https://gamebanana.com) and its mod authors: the in-app cheat and mod downloads.
 - [Ryujinx](https://github.com/Ryujinx/Ryujinx)'s shader translator, [Eden](https://git.eden-emu.dev/eden-emu/eden),
   [lsfg-vk](https://github.com/PancakeTAS/lsfg-vk), [switch2mac](https://github.com/azmasm/switch2mac),
@@ -405,15 +439,15 @@ Cherry Native exists thanks to these projects and the people behind them:
 
 ### Cherry Native contributors and testers
 
-[MRBHS](https://github.com/MRBHS), [Mrppkk](https://github.com/Mrppkk), [godfish523-crypto](https://github.com/godfish523-crypto), [TGffxi](https://github.com/TGffxi), [halasik3](https://github.com/halasik3), [trypixar-cloud](https://github.com/trypixar-cloud), [3decker](https://github.com/3decker), [Thudham](https://github.com/Thudham), [Felipemon00](https://github.com/Felipemon00), [RianGouveia](https://github.com/RianGouveia), [pume123456-cmd](https://github.com/pume123456-cmd), [izzat12312](https://github.com/izzat12312), [Jacky7890](https://github.com/Jacky7890), [Swieteen](https://github.com/Swieteen), [betojozpk-dotcom](https://github.com/betojozpk-dotcom), [dazziboo-ctrl](https://github.com/dazziboo-ctrl), [xxxnas](https://github.com/xxxnas), [viva-dany-lgtm](https://github.com/viva-dany-lgtm), [DrMarte-67](https://github.com/DrMarte-67), [Varyag1915](https://github.com/Varyag1915), [Gediael1](https://github.com/Gediael1), [BLUNOXD](https://github.com/BLUNOXD), [MadDevilBR](https://github.com/MadDevilBR), [Dasvin96](https://github.com/Dasvin96), [1of1script-1](https://github.com/1of1script-1)
+[Drik0](https://github.com/Drik0), [NELL512](https://github.com/NELL512), [kmb808](https://github.com/kmb808), [navamejiapablito-cpu](https://github.com/navamejiapablito-cpu), [cherryuserhe](https://github.com/cherryuserhe), [Digitron123](https://github.com/Digitron123), [Brucelyu6](https://github.com/Brucelyu6), [HeroCaedus](https://github.com/HeroCaedus), [HARVEST-cmd](https://github.com/HARVEST-cmd), [higornaitt](https://github.com/higornaitt), [lorepappo99](https://github.com/lorepappo99), [kaihatsufu-bit](https://github.com/kaihatsufu-bit), [glencatt](https://github.com/glencatt), [tokyokks](https://github.com/tokyokks), [Avelinorg](https://github.com/Avelinorg), [MRBHS](https://github.com/MRBHS), [Mrppkk](https://github.com/Mrppkk), [godfish523-crypto](https://github.com/godfish523-crypto), [TGffxi](https://github.com/TGffxi), [halasik3](https://github.com/halasik3), [trypixar-cloud](https://github.com/trypixar-cloud), [3decker](https://github.com/3decker), [Thudham](https://github.com/Thudham), [Felipemon00](https://github.com/Felipemon00), [RianGouveia](https://github.com/RianGouveia), [pume123456-cmd](https://github.com/pume123456-cmd), [izzat12312](https://github.com/izzat12312), [Jacky7890](https://github.com/Jacky7890), [Swieteen](https://github.com/Swieteen), [betojozpk-dotcom](https://github.com/betojozpk-dotcom), [dazziboo-ctrl](https://github.com/dazziboo-ctrl), [xxxnas](https://github.com/xxxnas), [viva-dany-lgtm](https://github.com/viva-dany-lgtm), [DrMarte-67](https://github.com/DrMarte-67), [Varyag1915](https://github.com/Varyag1915), [Gediael1](https://github.com/Gediael1), [BLUNOXD](https://github.com/BLUNOXD), [MadDevilBR](https://github.com/MadDevilBR), [Dasvin96](https://github.com/Dasvin96), [1of1script-1](https://github.com/1of1script-1)
 
 ### Banana Native contributors
 
-[1982tito](https://git.eden-emu.dev/1982tito), [aidankinzett](https://git.eden-emu.dev/aidankinzett), [Amost-](https://github.com/Amost-), [blasteryui](https://git.eden-emu.dev/blasteryui), [casual-goon](https://git.eden-emu.dev/casual-goon), [Cer0-D](https://github.com/Cer0-D), [cr1stian](https://git.eden-emu.dev/cr1stian), [dopper](https://git.eden-emu.dev/dopper), [drew2388](https://git.eden-emu.dev/drew2388), [endSly](https://git.eden-emu.dev/endSly), [FrenklinFish](https://git.eden-emu.dev/FrenklinFish), [huahuahuahuahuahuahuahua](https://github.com/huahuahuahuahuahuahuahua), [iH8Ecchi](https://git.eden-emu.dev/iH8Ecchi), [inazuma2k8](https://git.eden-emu.dev/inazuma2k8), [ishtiaq156](https://github.com/ishtiaq156), [ligne12](https://github.com/ligne12), [loganrennick](https://git.eden-emu.dev/loganrennick), [lsmsmx](https://github.com/lsmsmx), [miol7s.h](https://git.eden-emu.dev/miol7s.h), [mleo2003](https://github.com/mleo2003), [MOHAMM3DX](https://git.eden-emu.dev/MOHAMM3DX), [nebadasSwifty](https://git.eden-emu.dev/nebadasSwifty), [nevercholt](https://git.eden-emu.dev/nevercholt), [Omnicrash](https://git.eden-emu.dev/Omnicrash), [P1R4N351](https://git.eden-emu.dev/P1R4N351), [parsifal295](https://github.com/parsifal295), [pyrodonkey](https://git.eden-emu.dev/pyrodonkey), [racerx](https://git.eden-emu.dev/racerx), [Raphix91](https://github.com/Raphix91), [sabogalc](https://git.eden-emu.dev/sabogalc), [ts-miller](https://git.eden-emu.dev/ts-miller), [v0lumehi](https://github.com/v0lumehi), [vscunha](https://git.eden-emu.dev/vscunha), [Wick3dPhant0m](https://git.eden-emu.dev/Wick3dPhant0m), [wraphs](https://git.eden-emu.dev/wraphs)
+[Dokgo](https://git.eden-emu.dev/Dokgo), [rseeley1188](https://git.eden-emu.dev/rseeley1188), [1982tito](https://git.eden-emu.dev/1982tito), [aidankinzett](https://git.eden-emu.dev/aidankinzett), [Amost-](https://github.com/Amost-), [blasteryui](https://git.eden-emu.dev/blasteryui), [casual-goon](https://git.eden-emu.dev/casual-goon), [Cer0-D](https://github.com/Cer0-D), [cr1stian](https://git.eden-emu.dev/cr1stian), [dopper](https://git.eden-emu.dev/dopper), [drew2388](https://git.eden-emu.dev/drew2388), [endSly](https://git.eden-emu.dev/endSly), [FrenklinFish](https://git.eden-emu.dev/FrenklinFish), [huahuahuahuahuahuahuahua](https://github.com/huahuahuahuahuahuahuahua), [iH8Ecchi](https://git.eden-emu.dev/iH8Ecchi), [inazuma2k8](https://git.eden-emu.dev/inazuma2k8), [ishtiaq156](https://github.com/ishtiaq156), [ligne12](https://github.com/ligne12), [loganrennick](https://git.eden-emu.dev/loganrennick), [lsmsmx](https://github.com/lsmsmx), [miol7s.h](https://git.eden-emu.dev/miol7s.h), [mleo2003](https://github.com/mleo2003), [MOHAMM3DX](https://git.eden-emu.dev/MOHAMM3DX), [nebadasSwifty](https://git.eden-emu.dev/nebadasSwifty), [nevercholt](https://git.eden-emu.dev/nevercholt), [Omnicrash](https://git.eden-emu.dev/Omnicrash), [P1R4N351](https://git.eden-emu.dev/P1R4N351), [parsifal295](https://github.com/parsifal295), [pyrodonkey](https://git.eden-emu.dev/pyrodonkey), [racerx](https://git.eden-emu.dev/racerx), [Raphix91](https://github.com/Raphix91), [sabogalc](https://git.eden-emu.dev/sabogalc), [ts-miller](https://git.eden-emu.dev/ts-miller), [v0lumehi](https://github.com/v0lumehi), [vscunha](https://git.eden-emu.dev/vscunha), [Wick3dPhant0m](https://git.eden-emu.dev/Wick3dPhant0m), [wraphs](https://git.eden-emu.dev/wraphs)
 
 ### Peanuts Native contributors
 
-[igawa6](https://github.com/igawa6), [davdxpx](https://github.com/davdxpx), [intermission88](https://github.com/intermission88), [tapionallanaire](https://github.com/tapionallanaire), [g0giberry](https://github.com/g0giberry), [thehobbit85](https://github.com/thehobbit85), [shamonj03](https://github.com/shamonj03), [codetz7](https://github.com/codetz7), [rossmessing](https://github.com/rossmessing), [dnyan007](https://github.com/dnyan007), [aaron4567891-prog](https://github.com/aaron4567891-prog), [Alliance-Sky](https://github.com/Alliance-Sky), [zelkibuilds](https://github.com/zelkibuilds), [zeedif](https://github.com/zeedif), [ts-miller](https://github.com/ts-miller), [ridhanwara](https://github.com/ridhanwara), [bryan-era24](https://github.com/bryan-era24), [Filip722](https://github.com/Filip722), [Sed-El](https://github.com/Sed-El), [aldotms89](https://github.com/aldotms89), [beep124214eaw](https://github.com/beep124214eaw), [999sian](https://github.com/999sian), [andradereyes](https://github.com/andradereyes), [raptaml](https://github.com/raptaml), [vhoxha08](https://github.com/vhoxha08), [ydorb-design](https://github.com/ydorb-design), [ssv0225](https://github.com/ssv0225), [marojiro](https://github.com/marojiro), [fireworksordie](https://github.com/fireworksordie), [ddagent](https://github.com/ddagent), [buinghia98](https://github.com/buinghia98), [danielcamilo1](https://github.com/danielcamilo1), [bombastompa](https://github.com/bombastompa), [skyhong2002](https://github.com/skyhong2002), [trefeon](https://github.com/trefeon), [Tauburn42](https://github.com/Tauburn42), [ltkien0105](https://github.com/ltkien0105), [gerdguerrero](https://github.com/gerdguerrero), [arlomonroe](https://github.com/arlomonroe), [kenccc](https://github.com/kenccc), [elliott-groves](https://github.com/elliott-groves), [nomnomab](https://github.com/nomnomab), [2435520275](https://github.com/2435520275), [Shape6253](https://github.com/Shape6253), [nckstwrt](https://github.com/nckstwrt), [jhuerta27](https://github.com/jhuerta27), [frankzzz](https://github.com/frankzzz), [delusional-png](https://github.com/delusional-png), [darth0n3](https://github.com/darth0n3), [darkwuta](https://github.com/darkwuta), [SolberLight](https://github.com/SolberLight), [virizar](https://github.com/virizar), [Unknown15u](https://github.com/Unknown15u), [ArchOwlen](https://github.com/ArchOwlen), [joonhyuk](https://github.com/joonhyuk), [Filip722-glorium](https://github.com/Filip722-glorium), [Ezequiel-CE](https://github.com/Ezequiel-CE), [Eduard-Golub](https://github.com/Eduard-Golub), [EduardGolub](https://github.com/EduardGolub)
+[zerosparrows](https://github.com/zerosparrows), [aidencantcode](https://github.com/aidencantcode), [JohnnyM93](https://github.com/JohnnyM93), [mushishixian](https://github.com/mushishixian), [ZahakJ](https://github.com/ZahakJ), [igawa6](https://github.com/igawa6), [davdxpx](https://github.com/davdxpx), [intermission88](https://github.com/intermission88), [tapionallanaire](https://github.com/tapionallanaire), [g0giberry](https://github.com/g0giberry), [thehobbit85](https://github.com/thehobbit85), [shamonj03](https://github.com/shamonj03), [codetz7](https://github.com/codetz7), [rossmessing](https://github.com/rossmessing), [dnyan007](https://github.com/dnyan007), [aaron4567891-prog](https://github.com/aaron4567891-prog), [Alliance-Sky](https://github.com/Alliance-Sky), [zelkibuilds](https://github.com/zelkibuilds), [zeedif](https://github.com/zeedif), [ts-miller](https://github.com/ts-miller), [ridhanwara](https://github.com/ridhanwara), [bryan-era24](https://github.com/bryan-era24), [Filip722](https://github.com/Filip722), [Sed-El](https://github.com/Sed-El), [aldotms89](https://github.com/aldotms89), [beep124214eaw](https://github.com/beep124214eaw), [999sian](https://github.com/999sian), [andradereyes](https://github.com/andradereyes), [raptaml](https://github.com/raptaml), [vhoxha08](https://github.com/vhoxha08), [ydorb-design](https://github.com/ydorb-design), [ssv0225](https://github.com/ssv0225), [marojiro](https://github.com/marojiro), [fireworksordie](https://github.com/fireworksordie), [ddagent](https://github.com/ddagent), [buinghia98](https://github.com/buinghia98), [danielcamilo1](https://github.com/danielcamilo1), [bombastompa](https://github.com/bombastompa), [skyhong2002](https://github.com/skyhong2002), [trefeon](https://github.com/trefeon), [Tauburn42](https://github.com/Tauburn42), [ltkien0105](https://github.com/ltkien0105), [gerdguerrero](https://github.com/gerdguerrero), [arlomonroe](https://github.com/arlomonroe), [kenccc](https://github.com/kenccc), [elliott-groves](https://github.com/elliott-groves), [nomnomab](https://github.com/nomnomab), [2435520275](https://github.com/2435520275), [Shape6253](https://github.com/Shape6253), [nckstwrt](https://github.com/nckstwrt), [jhuerta27](https://github.com/jhuerta27), [frankzzz](https://github.com/frankzzz), [delusional-png](https://github.com/delusional-png), [darth0n3](https://github.com/darth0n3), [darkwuta](https://github.com/darkwuta), [SolberLight](https://github.com/SolberLight), [virizar](https://github.com/virizar), [Unknown15u](https://github.com/Unknown15u), [ArchOwlen](https://github.com/ArchOwlen), [joonhyuk](https://github.com/joonhyuk), [Filip722-glorium](https://github.com/Filip722-glorium), [Ezequiel-CE](https://github.com/Ezequiel-CE), [Eduard-Golub](https://github.com/Eduard-Golub), [EduardGolub](https://github.com/EduardGolub)
 
 ## License
 

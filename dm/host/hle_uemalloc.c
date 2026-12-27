@@ -43,10 +43,20 @@ enum { NSLOT = 32 };
 
 static plat_zone_t *g_zone;
 static _Atomic int64_t g_used, g_peak;   // bytes in use (usable sizes) and their high-water mark, for the [mem] line (one per 256 MB of new peak)
-static void used(int64_t d) {
-    int64_t after = atomic_fetch_add(&g_used, d) + d, peak = atomic_load(&g_peak);
-    while (after > peak && !atomic_compare_exchange_weak(&g_peak, &peak, after)) {}
+// Each thread sums its own changes and adds them to g_used once they reach USED_BATCH either way (Banana #1159): every malloc and free took two shared atomics,
+// contended across Unreal's worker threads. g_used is then off by less than USED_BATCH a thread, which the [mem] line and the out-of-memory message can bear
+enum { USED_BATCH = 256 << 10 };
+static __thread int64_t t_used_delta;
+static void used_flush(int64_t d) {
+    int64_t after = atomic_fetch_add_explicit(&g_used, d, memory_order_relaxed) + d, peak = atomic_load_explicit(&g_peak, memory_order_relaxed);
+    if (__builtin_expect(after <= peak, 1)) return;
+    while (after > peak && !atomic_compare_exchange_weak_explicit(&g_peak, &peak, after, memory_order_relaxed, memory_order_relaxed)) {}
     if (after > peak && after >> 28 != peak >> 28) LOGQ(mem, "[mem] Unreal heap (host malloc zone) up to %.2f GB in use", after / 1073741824.0);
+}
+static inline void used(int64_t d) {
+    int64_t acc = t_used_delta + d;
+    if (__builtin_expect(acc >= USED_BATCH || acc <= -USED_BATCH, 0)) { t_used_delta = 0; used_flush(acc); }
+    else t_used_delta = acc;
 }
 // Unreal's virtual allocator gives span-sized blocks a 64 KiB-aligned base, and Wwise relies on it: it asks for 4 KiB alignment, then finds its span header by clearing the low 16 bits
 // of an interior pointer (Princess Peach: Showtime!). Scudo puts a large block at the end of its mapping, 16 bytes aligned unless asked for more

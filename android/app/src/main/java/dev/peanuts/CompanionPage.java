@@ -222,7 +222,7 @@ final class CompanionPage {
         batteryAt = now;
         try {
             android.os.BatteryManager bm = (android.os.BatteryManager) getContext().getSystemService(Context.BATTERY_SERVICE);
-            if (bm != null) Bridge.battery(bm.getIntProperty(android.os.BatteryManager.BATTERY_PROPERTY_CAPACITY), bm.isCharging());
+            if (bm != null) try { Bridge.battery(bm.getIntProperty(android.os.BatteryManager.BATTERY_PROPERTY_CAPACITY), bm.isCharging()); } catch (UnsatisfiedLinkError ignored) { }
         } catch (UnsatisfiedLinkError | RuntimeException ignored) { }
     }
 

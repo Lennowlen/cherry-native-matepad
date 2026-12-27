@@ -11,4 +11,16 @@
     <string name="er_fps60_off">게임 자체의 30 또는 40fps 제한을 유지합니다.</string>
     <string name="ctrl_dock">Dock으로 전환</string>
     <string name="ctrl_dock_hint">게임이 컨트롤러를 다시 요청했습니다. 일부 게임은 휴대 모드에서 한 명만 받습니다. Dock으로 전환한 뒤 OK를 누르세요.</string>
+    <string name="w3_output_own">게임 기본값(휴대 720p, 독 1080p)</string>
+    <string name="w3_scene_half">동적, 최저 %1$s</string>
+    <string name="w3_shadows">태양 그림자</string>
+    <string name="w3_sharpen">게임 자체 추가 선명도</string>
+    <string name="w3_scene_sharp">더 선명하게 (30fps 기준, GPU 부하 증가)</string>
+    <string name="w3_scene_fixed">고정: %1$s</string>
+    <string name="w3_textures">움직일 때 텍스처</string>
+    <string name="w3_steady">식물과 움직임 (FSR 3.1)</string>
+    <string name="w3_steady_more">더 안정적</string>
+    <string name="w3_steady_own">FSR 기본값</string>
+    <string name="w3_shadows_own">게임 기본값</string>
+    <string name="w3_shadows_light">더 가볍게(디테일 절반)</string>
 </resources>

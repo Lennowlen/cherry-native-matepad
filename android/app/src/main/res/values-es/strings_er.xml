@@ -11,4 +11,16 @@
     <string name="er_fps60_off">El juego mantiene su propio límite de 30 o 40 fps.</string>
     <string name="ctrl_dock">Cambiar a Dock</string>
     <string name="ctrl_dock_hint">El juego ha vuelto a pedir los mandos: algunos juegos solo admiten un jugador en modo portátil. Cambia a Dock y pulsa OK.</string>
+    <string name="w3_output_own">La del propio juego (720p portátil, 1080p dock)</string>
+    <string name="w3_scene_half">Dinámica, hasta %1$s</string>
+    <string name="w3_shadows">Sombras del sol</string>
+    <string name="w3_sharpen">Nitidez extra del juego</string>
+    <string name="w3_scene_sharp">Más nítida (para 30 fps, más GPU)</string>
+    <string name="w3_scene_fixed">Fija: %1$s</string>
+    <string name="w3_textures">Texturas en movimiento</string>
+    <string name="w3_steady">Plantas y movimiento (FSR 3.1)</string>
+    <string name="w3_steady_more">Más estable</string>
+    <string name="w3_steady_own">Valor de FSR</string>
+    <string name="w3_shadows_own">Las del propio juego</string>
+    <string name="w3_shadows_light">Más ligeras (mitad de detalle)</string>
 </resources>

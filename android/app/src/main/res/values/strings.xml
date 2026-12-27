@@ -136,7 +136,7 @@
     <string name="home_pick_your_dump_folder_with">Pick your dump folder (with base/, and updates/ if any)</string>
     <string name="home_pick_your_game_s_nup">Pick your game\'s .nup or .nsp file</string>
     <string name="home_play_anyway">Play anyway</string>
-    <string name="home_ported_from_eden_gpl_3">Ported from Eden (GPL-3.0-or-later). Lossless.dll is yours; it is never part of the app.</string>
+    <string name="home_ported_from_eden_gpl_3">LSFG is ported from Eden (GPL-3.0-or-later) and uses your own Lossless.dll, which is never part of the app. ZeroFG by hy300leosquizz and the ZeroFG contributors (Apache-2.0).</string>
     <string name="home_reading_the_game_files">Reading the game files…</string>
     <string name="home_ready">Ready</string>
     <string name="home_ready_game_code_update_paused">Ready · game code update paused</string>
@@ -565,7 +565,7 @@
     <string name="prepare_delete">Delete</string>
 
     <!-- placeholders: sentences that had variables glued in (MainActivity) -->
-    <string name="settings_about_games">Games in this app:%1$s\n\nBased on nxnative by seedds. LSFG from Eden (GPL-3.0).</string>
+    <string name="settings_about_games">Games in this app:%1$s\n\nBased on nxnative by seedds. LSFG from Eden (GPL-3.0). ZeroFG by hy300leosquizz and the ZeroFG contributors (Apache-2.0).</string>
     <string name="home_the_save_at">The save: %1$s</string>
     <string name="home_copied_into_the_app">Copied into the app: %1$s</string>
     <string name="home_game_now_uses">%1$s now uses %2$s.</string>

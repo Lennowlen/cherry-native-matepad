@@ -131,6 +131,21 @@ Current. Walking the field route with the values changed live every 38 s (two pa
 
 In the first, valid-looking windows the draw distance gave 21.6 fps at Auto against 26.5 at 150 (GPU 24.8 ms against 33 ms); later windows are heat-affected. Model detail changes triangle counts, not draw calls, so any gain would be GPU time, which this test cannot show; foliage showed no drop in draws. Not run: Turnip, the castle walk, cutscenes. Fog at the cut was checked by screenshot only (draw distance 100 and 40, fog on and off): the hard horizon band becomes a smooth fade into the sky's haze.
 
+## Options from Evenwake
+
+Ported 2026-12-27 from [Evenwake](https://github.com/Royal-Leiru/evenwake) (Royal-Leiru, GPL-3.0, a fork of Asterwake 1.3.4); unit-tested here, not run on a phone. Each takes detail away for speed, so all are **off** until chosen in Game settings. The gains are Evenwake's own, on an AYN Thor (Adreno 740) in Kokiri Forest.
+
+| Option | Switch | What it does |
+|---|---|---|
+| Two shadow layers | `DM_OOT_SHADOW_CASCADES=2` | The moving shadow has two cascades instead of three; the last one reaches as far as the game's |
+| Thinner grass | `DM_OOT_TURF_DENSITY=50` | The turf density values of `content:/Pack/Foliage.pack.zs` halved in memory as the game opens it (its zstd dictionary comes from `Pack/ZsDic.pack.zs`); the file is not changed. Applies at the next start |
+| Plants follow the load | `DM_OOT_FOLIAGE_AUTO=1` | Only with a frame limit: the foliage distance falls to 30 % while the GPU takes over 0.925 of the frame and rises to the game's own where there is room |
+| Slower reflections | `DM_OOT_CUBE_EVERY=4` | A face of the 128x128 reflection cube is drawn every fourth turn: 0.8 ms of GPU time a frame there |
+| Resolution for 30 fps | `DM_VK_TS_GAIN=53` | The game's dynamic resolution reads its GPU time at 53 %, so it aims at 30 fps, not 60. Only with a 30 fps limit |
+| Even frame generation | `DM_LSFG_STEADY=1` | Generated and own pictures on one timeline of the panel's refreshes. Evenwake measured 16 to 18 ms more latency |
+
+Evenwake learns when a generated picture was done through a change to its own Turnip. This project's drivers do not have it, so `vka_present.c` learns it after the second picture's present, on any driver: the correction comes one game frame later. Its presents outside the queue lock were not ported for the same reason. Skipped occlusion counts are this project's default for this game already.
+
 ## Fog at the cut
 
 Current, 2026-11-16 (levels unit-tested; their numbers come from a phone sweep, the levels themselves not phone-checked). Game settings › Advanced › **Fog at the cut** (Experimental; Light, Medium, Strong, Auto = the game's own fog) sets `DM_OOT_FOG_AT_CUT=<1..3>`: while a [Draw distance](#draw-distance) d is set, the game's own distance fogs that end beyond the cut are moved to fade in from the level's start and be full at 0.95 d (levels below), just inside the clip at near + d, in `dm/host/android/oot_fog.c` (MIT), on two observation gates (`patches.py` `OBS`, `OBS_OOT_FOG` 37, main build `e0f3ccfaf50065ae4ea01eb5aeb13b1a`). A `live` row: the in-game panel offers it, and the host reads both switches at every gate (`android/tools/nxctl.sh env DM_OOT_FOG_AT_CUT=1`). No shader or RomFS change; the new gates change the rewritten main, so players re-Prepare once. A per-game rule: the fog terms are floats in constant buffers that the host cannot tell apart.

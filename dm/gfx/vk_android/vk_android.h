@@ -25,6 +25,9 @@ __attribute__((visibility("default"))) void nxhost_framegen_set(int on, int mult
 // DLL, performance (the status says so). Taken from the next frame (the chain is made again)
 __attribute__((visibility("default"))) void nxhost_framegen_quality(int quality);
 __attribute__((visibility("default"))) int nxhost_framegen_status(char *buf, int n);
+// The generator of the frames: the one running ("lsfg", "zerofg", "" for none), and the in-game panel's choice ("lsfg", "zerofg", "auto"), taken at the next game frame
+__attribute__((visibility("default"))) const char *nxhost_framegen_backend(void);
+__attribute__((visibility("default"))) void nxhost_framegen_backend_set(const char *name);
 // Where the letterboxed picture sits in the window's free space, never scaled or cropped: x 0 = left, 1 = right; y 0 = top, 1 = bottom (as the user sees it); 0.5 = centred,
 // the default. Taken from the next present; values outside 0..1 are clamped
 __attribute__((visibility("default"))) void nxhost_picture_place(float x, float y);

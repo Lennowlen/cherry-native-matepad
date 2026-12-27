@@ -61,6 +61,7 @@ typedef struct { const char *name; void *fn; const char *why; const char *to; } 
 void *dm_bigstack_caller(void *ra);
 
 // Operation mode (0 handheld / 1 docked): owned by hle_oe.c, and the hid controller style follows it; the front end can switch it at runtime
+void dm_vi_resolution(int vulkan, int *w, int *h);   // hle_vi.c: the display size a game sees (vulkan: a guest Vulkan surface)
 int dm_opmode(void);
 void dm_set_opmode(int m);          // On change, push notification 30 / 31 (and 300 when the graphics scale follows the mode) according to the switches the game has turned on
 // Focus (1 foreground / 2 focus lost / 3 background): called by the front end on lifecycle changes; a change pushes notification 15
@@ -90,6 +91,7 @@ static inline void dm_applet_leave_(const char *const *name) { (void)name; dm_ap
 extern uint8_t *dm_fps_state;   // frame step state page (loader.c install_fps_state): +0 float target fps, +4 movie flag (dm_movie_playing, written by the host at each present: Tears of the Kingdom's step stub caps its first, undecided steps by it), +0x10 float render scale, +0x18 double game seconds stepped; NULL when the build has none
 extern int dm_fps_step_max;   // loader.c: the largest step the frame step stubs give the game (patch_nso.py ctx.step_max; 0 = FSTEP_MAX)
 int dm_movie_playing(void);   // hle_movie.c: a video decoder of the SDK's movie library handed out a picture in the last half second (the frame step then holds 30 fps)
+int dm_movie_hz(void);   // hle_movie.c: the picture rate of the nn::movie movie playing, 0 when none
 void dm_audio_suspend(int on);
 void dm_audio_set_volume(float gain);   // the app's volume, 0 muted to 1 full, on every output from now on (hle_audio.c; DM_AUDIO_VOLUME gives the start value)
 uint64_t dm_audio_render_calls(void);   // Cumulative sound card callback count (the silent sink is not counted)

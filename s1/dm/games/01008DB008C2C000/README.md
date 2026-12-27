@@ -8,6 +8,10 @@ The same keys as Sword's profile, for the same reasons ([Sword, What it needs](.
 
 `patches.tsv`: four cuts in the dress-up function for the title screen's null read when an outfit part has not loaded yet (nx2android's, measured there on Pokémon Sword on another Android device; not seen on the AYN Thor).
 
+## Timing at 60 fps
+
+[`patches.py`](patches.py) (the same file for Sword and Shield 1.3.2) corrects the parts of the game that count 30 updates a second while the `fps_lock` row makes it update 60 times: the `.bseq` cutscene clock (+2 an update), battle sequences and task lists, message speed and auto-advance (the game's own 60 fps tables), held-input repeat and the material tracks sampled between whole frames. Each site reads the frame rate cap when it runs, so a cap of 30 keeps the original instructions. Ported from nx2android (`7c32194d`, `9fdca32d`), which located the code in 1.0.0 and 1.3.2 of both games; not run on a device by this project. An existing pack must be rebuilt to get it.
+
 ## Files and shaders
 
 - The RomFS has the same layout as Sword's (GFPAK archives under `bin/archive`, Wwise banks, loose BNSH files); `bin/sound/NX64/wwise/bank/Stream.pck` is the `romfs_marker` again.

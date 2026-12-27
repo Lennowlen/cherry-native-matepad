@@ -58,6 +58,7 @@ typedef struct {
     uint32_t fifo[8], fhead, fcount;          // acquirable indices
     uint32_t pend[CV_BUFS], phead, pcount;    // released, waiting for a picture
     vpx_image_t *held[CV_HOLDMAX]; int64_t held_ts[CV_HOLDMAX]; uint8_t held_eos[CV_HOLDMAX]; int nheld;
+    int64_t eos_ts, last_ts;   // the time of an end-of-stream packet with no picture to carry it; the time of the last picture given to a buffer
     int eos_pending, input_ended;   // EOS waiting for an output slot; separately, the last input was accepted
     unsigned startup_trace_left;   // DM_CODEC_STATS=2, under mu after Initialize
     FILE *picture_trace;   // optional VP9 reference stream, written by the thread that calls libvpx
@@ -294,7 +295,7 @@ static void drain_from(cv_dec *d, int took, int before) {
             vpx_image_t *im = d->held[0]; int64_t ts = d->held_ts[0]; uint8_t eos = d->held_eos[0];
             memmove(d->held, d->held + 1, sizeof d->held[0] * (CV_HOLDMAX - 1)); memmove(d->held_ts, d->held_ts + 1, sizeof d->held_ts[0] * (CV_HOLDMAX - 1));
             memmove(d->held_eos, d->held_eos + 1, CV_HOLDMAX - 1); d->nheld--;
-            b->w = (uint16_t)im->d_w; b->h = (uint16_t)im->d_h; b->ts = ts; b->eos = eos;
+            b->w = (uint16_t)im->d_w; b->h = (uint16_t)im->d_h; b->ts = d->last_ts = ts; b->eos = eos;
             if (b->pool && b->pidx < b->pool->count) {
                 uint64_t start = 0;
                 unsigned tag = (((unsigned)d->seq & 15) << 12) | ((unsigned)(d->pictures + 1) & 4095);
@@ -307,7 +308,10 @@ static void drain_from(cv_dec *d, int took, int before) {
                 free(im->user_priv); im->user_priv = NULL;
                 if (b->pool->img[b->pidx]) cv_img_free(b->pool->img[b->pidx]); b->pool->img[b->pidx] = im; } else cv_img_free(im);
             if (!d->pictures++) LOGQ(codec, "[codec] %s decoder %u: first picture %ux%u into buffer %u", k_cv_name[d->codec], d->id, b->w, b->h, i);
-        } else { b->w = b->h = 0; b->ts = 0; b->eos = 1; d->eos_pending = 0; }
+        } else {   // never earlier than the last picture (as hle_movie.c's md_eos_pts): at time 0, or at the -1000 its packet carries, the end looked long overdue to DAVE THE DIVER's
+                   // Unity player, which in some starts kept that buffer and never ended its logo movie (nxnative f88bdde3)
+            b->w = b->h = 0; b->ts = d->eos_ts > d->last_ts ? d->eos_ts : d->last_ts; b->eos = 1; d->eos_pending = 0;
+        }
         if (b->eos) LOGQ(codec, "[codec] %s decoder %u: end of stream after %llu pictures", k_cv_name[d->codec], d->id, (unsigned long long)d->pictures);
         b->filled = 1; b->filled_gen = b->gen; d->seen[i] = 0; d->st.nfill++;
         spt_fire(d, i);
@@ -600,7 +604,7 @@ static Result cv_dec_reset(void *t, const char *call) {   // Stop / Flush: pictu
     if (d->th_ok) cv_qwait(d);   // queued packets dropped, a decode running finishes (its pictures given up) before the codec starts over
     for (int i = 0; i < d->nheld; i++) cv_img_free(d->held[i]);
     if (cv_stat_on()) { cv_stat_flush(d, now_ns(), " (to Stop / Flush)"); d->st.last_pic_ns = 0; }
-    d->nheld = 0; d->eos_pending = 0; d->input_ended = 0; d->stream_pkts = 0; d->ref_pending = 0;
+    d->nheld = 0; d->eos_pending = 0; d->last_ts = 0; d->input_ended = 0; d->stream_pkts = 0; d->ref_pending = 0;
     cv_open(d);
     if (d->event) hle_signal_system_event(d->event);
     cv_startup_call(d, call, -1, 0);
@@ -699,9 +703,9 @@ static int cv_decode(cv_dec *d, const void *data, uint64_t size, int64_t ts, boo
     return n;
 }
 // A packet's pictures wait for released buffers (end of stream marks the last one, or comes as a buffer of its own); decoder lock held
-static void cv_deliver(cv_dec *d, vpx_image_t **pic, const int64_t *pts, int n, bool eos, uint64_t dec_ns, int counted) {
+static void cv_deliver(cv_dec *d, vpx_image_t **pic, const int64_t *pts, int n, bool eos, int64_t eos_ts, uint64_t dec_ns, int counted) {
     int got = 0; for (int k = 0; k < n; k++) got += cv_hold(d, pic[k], pts[k]);
-    if (eos) { if (got) d->held_eos[d->nheld - 1] = 1; else d->eos_pending = 1; }
+    if (eos) { if (got) d->held_eos[d->nheld - 1] = 1; else { d->eos_pending = 1; d->eos_ts = eos_ts; } }
     if (cv_stat_on()) {
         if (counted && d->st.ndec < CV_STAT_N) d->st.dec_ms[d->st.ndec++] = (float)(dec_ns / 1e6);
         d->st.held_sum += (uint32_t)d->nheld; d->st.held_n++; if ((uint32_t)d->nheld > d->st.held_max) d->st.held_max = (uint32_t)d->nheld;
@@ -736,7 +740,7 @@ static void *cv_worker(void *a) {
         // Submit signalled for this packet when it took it (drain took = 1); here the event rises only if room came back. Signalling again (took = 1) gave two signals for one
         // packet, and Mario Tennis Fever's player counts each as a packet it may send (CV_HOLD)
         int before = cv_load(d); d->nq--; d->busy = 0;
-        if (gen == d->qgen && !d->quit) { cv_deliver(d, pic, pts, n, p->eos, dns, p->size || p->eos); drain_from(d, 0, before); }
+        if (gen == d->qgen && !d->quit) { cv_deliver(d, pic, pts, n, p->eos, p->ts, dns, p->size || p->eos); drain_from(d, 0, before); }
         else for (int k = 0; k < n; k++) cv_img_free(pic[k]);   // decoded across a Stop / Flush or Finalize: given up
         pthread_cond_broadcast(&d->idle);
         free(p);
@@ -790,7 +794,7 @@ static Result cv_dec_submit(uint64_t *out, void *t, const void *data, uint64_t s
     } else {
         vpx_image_t *pic[CV_HOLDMAX]; int64_t pts[CV_HOLDMAX]; uint64_t t0 = now_ns();
         int n = cv_decode(d, data, size, ts, eos, pic, pts, cv_room(d) - d->nheld);
-        cv_deliver(d, pic, pts, n, eos, now_ns() - t0, size || eos);
+        cv_deliver(d, pic, pts, n, eos, ts, now_ns() - t0, size || eos);
     }
     if (eos) {
         d->input_ended = 1;
@@ -842,11 +846,13 @@ static Result cv_dec_props(uint16_t *w, uint16_t *h, uint16_t *cw, uint16_t *ch,
     return ok ? 0 : CV_NONE;
 }
 static Result cv_dec_encrypted(void) { static int once; if (!once++) LOG("[RED] nn::codec: an encrypted input buffer: protected streams are not served"); return CV_R(2004); }
-// Each decoder type's entry points, by their names in the SDK (the work buffer, the two Initialize overloads without the H.264 parameter sets, …)
+// Each decoder type's entry points, by their names in the SDK (the work buffer, the two Initialize overloads, …). H.264's two overloads end in the stream's parameter sets
+// (a pointer and a size; the other codecs' callers pass neither, so those are not read): they were dropped here until 2026-12-25, and a game that gives SPS / PPS only there
+// got no pictures ("AVC has no SPS / PPS": PRAGMATA and Resident Evil Requiem stayed black after their logos)
 #define CV_FAMILY(tag, codec, s_work, s_init, s_init2, s_fin, s_reg, s_unreg, s_start, s_stop, s_flush, s_ev, s_sub, s_enc, s_acq, s_rel, s_props) \
     HLE_FORCE(s_work, "the host decoder needs no work memory", Result, h_cv_##tag##work, uint64_t *size, uint64_t *align, uint64_t bs, uint16_t w, uint16_t h) { (void)bs; (void)w; (void)h; *size = 0x1000; *align = 0x1000; return 0; } \
-    HLE_FORCE(s_init, "decoded on the host", Result, h_cv_##tag##init, void *t, void *work, uint64_t wsize, uint64_t bs, uint16_t w, uint16_t h, uint32_t refs, uint32_t in, uint32_t out) { (void)work; (void)wsize; (void)bs; (void)refs; return cv_dec_init(t, codec, w, h, in, out, NULL, 0); } \
-    HLE_FORCE(s_init2, "decoded on the host", Result, h_cv_##tag##init2, void *t, uint64_t bs, uint16_t w, uint16_t h, uint32_t refs, uint32_t in, uint32_t out) { (void)bs; (void)refs; return cv_dec_init(t, codec, w, h, in, out, NULL, 0); } \
+    HLE_FORCE(s_init, "decoded on the host", Result, h_cv_##tag##init, void *t, void *work, uint64_t wsize, uint64_t bs, uint16_t w, uint16_t h, uint32_t refs, uint32_t in, uint64_t out, const void *csd, uint64_t csd_n) { (void)work; (void)wsize; (void)bs; (void)refs; return cv_dec_init(t, codec, w, h, in, (uint32_t)out, (codec) == CV_H264 ? csd : NULL, (codec) == CV_H264 ? csd_n : 0); } \
+    HLE_FORCE(s_init2, "decoded on the host", Result, h_cv_##tag##init2, void *t, uint64_t bs, uint16_t w, uint16_t h, uint32_t refs, uint32_t in, uint32_t out, const void *csd, uint64_t csd_n) { (void)bs; (void)refs; return cv_dec_init(t, codec, w, h, in, out, (codec) == CV_H264 ? csd : NULL, (codec) == CV_H264 ? csd_n : 0); } \
     HLE_FORCE(s_fin, "frees the host decoder", Result, h_cv_##tag##fin, void *t) { return cv_dec_fin(t); } \
     HLE_FORCE(s_reg, "a buffer of the host decoder, acquirable at once", Result, h_cv_##tag##reg, void *t, uint32_t i, void *pool, uint32_t pidx) { return cv_dec_reg(t, i, pool, pidx); } \
     HLE_FORCE(s_unreg, "the buffer leaves the host decoder", Result, h_cv_##tag##unreg, void *t, uint32_t i) { return cv_dec_unreg(t, i); } \

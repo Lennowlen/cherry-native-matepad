@@ -135,3 +135,17 @@ The Android adaptation keeps the game's original aspect field and corrects its c
 ## Peanuts Native (Evolved 272)
 
 The Switch 1 importer (`dm/peanuts/import`, `dev.peanuts.importer`), the resolution scale (`vka_resscale.h`, `vka_resscale.inc`) and the import screen's flow come from Peanuts Native by igawa6 (github.com/igawa6/peanuts-native, 0.1.8, `4ae5c2697baa`), under this project's license. `dm/peanuts/third_party/stb` is Sean Barrett's stb (public domain / MIT). Banana Native Evolved keeps its own name, icon and package.
+
+**ZeroFG.** Frame generation without `Lossless.dll` runs [ZeroFG](https://github.com/ZeroFGLabs/ZeroFG) 1.3.0 by hy300leosquizz and the ZeroFG contributors, dual-licensed Apache-2.0 or
+GPL-2.0-or-later and used here under Apache-2.0. It is shipped unmodified in [dm/third_party/zerofg](../dm/third_party/zerofg/README.md) with both licence texts
+([LICENSE](../dm/third_party/zerofg/LICENSE), [LICENSE-GPL-2.0](../dm/third_party/zerofg/LICENSE-GPL-2.0)); the APK carries the Apache-2.0 text as `assets/notices/zerofg-Apache-2.0.txt`. The
+wrapper around it (`vka_fg_zerofg.c`, `zerofg/zerofg_c.cc`) comes from Peanuts Native 0.2.3.
+
+```text
+ZeroFG — frame generation for mobile GPUs
+https://github.com/ZeroFGLabs/ZeroFG
+Copyright 2026 hy300leosquizz and the ZeroFG contributors
+Version: 1.3.0
+Used under the Apache License, Version 2.0
+Local changes: none
+```

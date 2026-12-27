@@ -38,6 +38,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
         //   2 0x923 / 0x3800  mesh: the task memory its task wrote (word 0 the mesh workgroup's index, records from 0x10)
         //   3 0x927 / 0xb800  task: the task memory (+4 = the mesh workgroups to launch); 0xb400, and 0x3400 for window 2, the same memory by half-words
         //   4 0x927 / 0xf800  mesh: the per-vertex planes (one 0x80-byte plane per output component, 32 vertices a chunk), then the per-primitive values
+        //     0x923 / 0xf800  mesh: the same memory read back (the word its plane stores left there)
         //   5 0x927 / 0x8000  mesh: the primitive index bytes (4 + n t ..., n the vertices per primitive: MeshShaderInfo.PrimitiveVertices), 8-bit stores
         //   6 0x927 / 0x8800  mesh: the counts header (byte 3 = the primitive count), 8-bit stores
         private enum AStageWindow
@@ -47,6 +48,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
             TaskMemoryRead,
             TaskMemoryReadBack,
             TaskMemoryWrite,
+            VertexPlanesRead,
             VertexPlanes,
             PrimitiveIndices,
             PrimitiveHeader,
@@ -83,7 +85,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
             int offset = x.Bits(40, 64);
 
             AStageWindow window = load
-                ? mode switch { 0x7800 => AStageWindow.Header, 0x3800 or 0x3400 => AStageWindow.TaskMemoryRead, 0xb800 or 0xb400 => AStageWindow.TaskMemoryReadBack, _ => AStageWindow.None }
+                ? mode switch { 0x7800 => AStageWindow.Header, 0x3800 or 0x3400 => AStageWindow.TaskMemoryRead, 0xb800 or 0xb400 => AStageWindow.TaskMemoryReadBack, 0xf800 => AStageWindow.VertexPlanesRead, _ => AStageWindow.None }
                 : mode switch { 0xb800 or 0xb400 => AStageWindow.TaskMemoryWrite, 0xf800 => AStageWindow.VertexPlanes, 0x8000 => AStageWindow.PrimitiveIndices, 0x8800 => AStageWindow.PrimitiveHeader, _ => AStageWindow.None };
 
             // Bits 74..75 of the instruction are the access width (2: a word, 1: an unsigned half-word; Mesa NAK's OpIsberd / OpIsbewr): the task memory's 16-bit entries
@@ -101,7 +103,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
             }
 
             bool taskWindow = window is AStageWindow.TaskMemoryWrite or AStageWindow.TaskMemoryReadBack;
-            bool meshWindow = window is AStageWindow.TaskMemoryRead or AStageWindow.VertexPlanes or AStageWindow.PrimitiveIndices or AStageWindow.PrimitiveHeader;
+            bool meshWindow = window is AStageWindow.TaskMemoryRead or AStageWindow.VertexPlanesRead or AStageWindow.VertexPlanes or AStageWindow.PrimitiveIndices or AStageWindow.PrimitiveHeader;
 
             if ((taskWindow && !mesh.IsTask) || (meshWindow && !mesh.IsMesh))
             {
@@ -149,6 +151,17 @@ namespace Ryujinx.Graphics.Shader.Instructions
                         Operand word = context.ShiftRightU32(context.BitwiseAnd(address, Const(mesh.PayloadWords * 4 - 1)), Const(2));
                         Operand loaded = context.Load(StorageKind.SharedMemory, mesh.PayloadMemoryId, word);
                         ASet(context, x, Narrow(x.Ra == RegisterConsts.RegisterZeroIndex ? loaded : context.ConditionalSelect(context.ICompareEqual(word, Const(0)), index, loaded), address));
+                    }
+
+                    return;
+
+                case AStageWindow.VertexPlanesRead:
+                    // The planes read back at a computed address (Monster Hunter Stories 3's 376409d44f529dc5): the word the plane stores left there, whichever
+                    // invocation stored it. Not masked, as the stores are not: CodeGenContext.MeshPlaneLoad reads the plane copy and gives 0 for a word outside
+                    // the vertex and per-primitive chunks. After mrsnicoleahall's patch 0004 for Banana Native
+                    if (x.Rd != RegisterConsts.RegisterZeroIndex)
+                    {
+                        ASet(context, x, Narrow(context.Load(StorageKind.SharedMemory, mesh.PlaneMemoryId, context.ShiftRightU32(address, Const(2))), address));
                     }
 
                     return;

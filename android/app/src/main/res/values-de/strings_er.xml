@@ -11,4 +11,16 @@
     <string name="er_fps60_off">Das Spiel behält sein eigenes Limit von 30 oder 40 fps.</string>
     <string name="ctrl_dock">Zu Dock wechseln</string>
     <string name="ctrl_dock_hint">Das Spiel hat erneut nach den Controllern gefragt: Manche Spiele erlauben im Handheld-Modus nur einen Spieler. Wechsle zu Dock und drücke dann OK.</string>
+    <string name="w3_output_own">Die des Spiels (720p Handheld, 1080p Dock)</string>
+    <string name="w3_scene_half">Dynamisch, bis %1$s</string>
+    <string name="w3_shadows">Sonnenschatten</string>
+    <string name="w3_sharpen">Zusätzliche Schärfe des Spiels</string>
+    <string name="w3_scene_sharp">Schärfer (für 30 fps, mehr GPU-Last)</string>
+    <string name="w3_scene_fixed">Fest: %1$s</string>
+    <string name="w3_textures">Texturen in Bewegung</string>
+    <string name="w3_steady">Pflanzen und Bewegung (FSR 3.1)</string>
+    <string name="w3_steady_more">Ruhiger</string>
+    <string name="w3_steady_own">FSR-Standard</string>
+    <string name="w3_shadows_own">Die des Spiels</string>
+    <string name="w3_shadows_light">Leichter (halbe Details)</string>
 </resources>

@@ -11,4 +11,16 @@
     <string name="er_fps60_off">Gra zachowuje własny limit 30 lub 40 kl./s.</string>
     <string name="ctrl_dock">Przełącz na Dock</string>
     <string name="ctrl_dock_hint">Gra ponownie poprosiła o kontrolery: niektóre gry w trybie przenośnym przyjmują tylko jednego gracza. Przełącz na Dock, a potem naciśnij OK.</string>
+    <string name="w3_output_own">Własne gry (720p przenośny, 1080p dok)</string>
+    <string name="w3_scene_half">Dynamiczna, do %1$s</string>
+    <string name="w3_shadows">Cienie słońca</string>
+    <string name="w3_sharpen">Dodatkowe wyostrzanie gry</string>
+    <string name="w3_scene_sharp">Ostrzejsza (pod 30 kl./s, większe obciążenie GPU)</string>
+    <string name="w3_scene_fixed">Stała: %1$s</string>
+    <string name="w3_textures">Tekstury w ruchu</string>
+    <string name="w3_steady">Rośliny i ruch (FSR 3.1)</string>
+    <string name="w3_steady_more">Stabilniej</string>
+    <string name="w3_steady_own">Domyślne FSR</string>
+    <string name="w3_shadows_own">Własne gry</string>
+    <string name="w3_shadows_light">Lżejsze (połowa szczegółów)</string>
 </resources>

@@ -26,7 +26,7 @@ with patch.dict(os.environ, DM_GAME=GAME):
 
 
 def nvn2(stage_byte, seed):
-    ctl = bytearray(0xd8); ctl[:4] = bytes.fromhex('34127698'); ctl[4:8] = b'\xc9\0\0\0'; ctl[0x56] = stage_byte; ctl[0x60] = seed
+    ctl = bytearray(0xd8); ctl[:4] = bytes.fromhex('34127698'); ctl[4:8] = b'\xc9\0\0\0'; ctl[0x56] = stage_byte; struct.pack_into('<3I', ctl, 0x58, 8, 8, seed)   # (a compute shader's workgroup; the seed is its depth)
     code = bytes([seed]) * 64
     struct.pack_into('<I', ctl, 0x44, len(code))
     return bytes(ctl), code
@@ -102,6 +102,19 @@ class Layer(unittest.TestCase):
         self.assertEqual(json.loads(facts[bare]), {'local': [8, 4, 2], 'shared': 32})
         self.assertEqual(json.loads(facts[cs]), {'local': [8, 4, 2], 'shared': 64, 'img': {'0': '2D'}})
         self.assertEqual(game.table('shader_facts.tsv').read_text(), source_facts)
+
+    def test_nvn2_compute_facts(self):
+        # Mario Kart World 1.0.0: its own compute shaders, in no table of the profile, were built with a workgroup of 1x1x1 (one texel of each 8x8 block written)
+        a = self.put(5, 1)
+        reqs, bad, pairs = L.read_requests(self.req, self.game)
+        self.assertEqual((list(reqs), bad), ([a], []))
+        _, profs = L.make_inputs(self.game, reqs, pairs, self.d / 'work')
+        facts = dict(l.split('\t') for l in (profs / GAME / 'shader_facts.tsv').read_text().splitlines())
+        self.assertEqual(json.loads(facts[a]), {'local': [8, 8, 1], 'shared': 0})
+        ctl, code = nvn2(5, 0)   # no workgroup: refused, not built with a default
+        L.S.KEY_SKIP = (0, 0); key = L.S.skey(ctl, code)
+        (self.req / f'{key}.ctl').write_bytes(ctl); (self.req / f'{key}.code').write_bytes(code)
+        self.assertIn('empty compute workgroup', L.read_requests(self.req, self.game)[1][0])
 
     def test_built_tsv(self):
         a = self.put(5, 1); b = self.put(5, 3)
@@ -194,6 +207,12 @@ class Layer(unittest.TestCase):
         self.assertEqual(inputs('aaaaaaaaaaaaaaaa'), '222222222222'); self.assertEqual(inputs('bbbbbbbbbbbbbbbb'), '222222222222')
         self.assertFalse((res / 'cccccccccccccccc.r').exists()); self.assertFalse((res / 'dddddddddddddddd.r').exists())   # their pixel shaders changed: translated again
         self.assertEqual(inputs('eeeeeeeeeeeeeeee'), '999999999999')
+        result('aaaaaaaaaaaaaaaa', '111111111111')
+        one = {'game': 'g00000000000', 'layer': '111111111111', 'vs': {}}   # an NVN2 compute shader's result of a tool that gave it no workgroup goes; one with it is carried
+        self.assertEqual(L.carry_results(res, {**one, 'cs_facts': 1}, 'g00000000000', '333333333333', {}, {'aaaaaaaaaaaaaaaa'}), (1, 0))
+        result('aaaaaaaaaaaaaaaa', '111111111111')
+        self.assertEqual(L.carry_results(res, one, 'g00000000000', '333333333333', {}, {'aaaaaaaaaaaaaaaa'}), (0, 1))
+        self.assertFalse((res / 'aaaaaaaaaaaaaaaa.r').exists())
         result('aaaaaaaaaaaaaaaa', '111111111111')
         self.assertEqual(L.carry_results(res, state, 'g11111111111', '222222222222', partners), (0, 0))   # the game's own inputs changed: nothing is carried
         self.assertEqual(L.carry_results(res, None, 'g00000000000', '222222222222', partners), (0, 0))

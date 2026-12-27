@@ -72,6 +72,7 @@ static int rs_can_locked(vka_img *im) {
     static int pot = -1; if (pot < 0) { const char *e = getenv("DM_RES_SCALE_POT"); pot = e && atoi(e) != 0; }
     uint32_t lim = V.props.limits.maxImageDimension2D;
     if (im->mode != ST_ZERO || im->from_mem || im->track || im->vtrack || im->wt || im->is_video || im->rs || im->vpool || im->soft || im->base) no = 1;   // not GPU content alone
+    else if (im->gl_ahb) no = 1;   // a GL texture's image: GL keeps drawing into its AHardwareBuffer, and a scaled copy would never see the later frames (NARUTO X BORUTO's menus gone at any scale but 1x)
     else if (d->target != NVN_TEXTURE_TARGET_2D || im->layers != 1 || im->levels != 1 || im->samples != 1 || im->depth != 1 || compressed(&im->f)) no = 2;   // PEANUTS: #734
     else if (d->flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET | NVN_TEXTURE_FLAGS_SPARSE | NVN_TEXTURE_FLAGS_VIDEO_DECODE)) no = 3;   // 323: image intent alone no longer refuses (as Eden): a real shader write makes it 1x first (vka_tex.c RS_WHY_STORAGE)
     else if (!pot && d->height <= 288 && im->f.kind == 0) no = 4;   // 323: a small colour target (Eden's height threshold) instead of every power-of-two square                      // a power-of-two square

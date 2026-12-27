@@ -195,7 +195,7 @@ int vka_gate_banned(const volatile uint32_t *w);
 void vka_gate_host_stall(int on);   // 1 / 0 around the host's own long work on the present path (the game's thread waits behind it): the gates' time stands still
 void vka_gate_extra(char *out, size_t n, uint64_t end_ns);   // slow-frame snapshot at entry to present
 void vka_gate_stats(uint64_t *n_word, uint64_t *n_cpu, uint64_t *n_time, uint64_t *wait_ns, uint64_t *idle_ns);   // cumulative: opened by their word, by a CPU wait, by their time; time armed; the part of it with the GPU idle
-int vka_gate_pending(void); int vka_gate_drain(uint64_t timeout_ns);   // gates not yet opened; wait until none is (the present on a driver that holds submissions back behind a gate: vka_dev.c)
+int vka_gate_pending(void); int vka_gate_drain_until(uint64_t deadline_ns);   // gates not yet opened; wait until none is (the present on a driver that holds submissions back behind a gate: vka_dev.c)
 int vka_gate_unsignalled(uint64_t g);
 void vka_device_lost(const char *what);   // a call returned VK_ERROR_DEVICE_LOST: the GPU hang is declared now (vka_dev.c)
 VkResult vka_host_signal(VkSemaphore s, uint64_t v);   // the host's own signal of a timeline value (a failed submission's), in step with host-signalled timelines (vka_dev.c)
@@ -218,6 +218,8 @@ void vka_rp_prog_forget(const prog_t *p);   // a finalized program leaves every 
 void vka_rp_set_queue_origin(int on);
 int vka_worker_on(void);                              // DM_VK_WORKER (default 1): submissions are replayed on the replay worker thread
 uint64_t vka_present_reserve(void);
+int vka_present_origin_ll(void);   // the picture being presented is stored bottom-up (vka_present.c; present thread)
+int vka_guest_high_rate(void);   // a Vulkan game's frame limit above 60 is on: guest_vk high_rate, or DM_VK_GUEST_HIGH_RATE (vka_guest.c, read once)
 void vka_present_fill(uint64_t tk, const tex_t *t, double period_s, const int crop[4]); void vka_present_settle(void);
 uint64_t vka_present_inline(const tex_t *t, double period_s, const int crop[4]);
 uint64_t vka_hang_ns(void);                         // how long a fence may make no progress before it is a hang (DM_VK_HANG_S, default 6 s)
@@ -442,6 +444,7 @@ typedef struct vka_img {
     // d.width / d.height the texture's); rs_no: it is not to be scaled (what it is, or its shape was denied): not asked again
     uint8_t rsc, rs_no;
 } vka_img;
+uint64_t vka_present_guest(vka_img *im, double period_s, const int crop[4], uint64_t fence);   // a guest Vulkan swapchain image (vka_guest.c)
 // PEANUTS begin (350): resolution scale (DM_RES_SCALE, restart only): vka_resscale.h the arithmetic, vka_resscale.inc (in vka_tex.c) the images and what the rest is for
 #include "vka_resscale.h"
 extern uint32_t vka_rs_q;   // the factor in quarters (VKRS_ONE = 1x: off), set once by vka_rs_init before anything is replayed
@@ -593,6 +596,9 @@ VkImageView vka_tex_id_view(int id, VkCommandBuffer cb, uint8_t dim, int storage
 void vka_tex_id_desc(int id, char *b, size_t n);
 int vka_tex_handle_words(uint64_t addr, uint32_t *words, size_t n);   // 0 if the compute pass already scanned these words in this submission
 void vka_tex_img_pool_use(VkCommandBuffer cb);   // a shader that indexes the image pool is bound (vka_tex.c "Images picked at run time"); cb: outside a pass, or VK_NULL_HANDLE
+int vka_tex_pool_missing(const uint64_t *addr, int n, uint32_t *words);   // how many of the handles at these addresses name a texture whose pool slot still holds the null view (DM_VK_POOL_HANDLES), their words into words
+int vka_tex_img_handle(uint64_t addr);   // the registered texture ID the handle at addr names, 0 = none
+vka_img *vka_tex_img_pool_tex(VkCommandBuffer cb, uint64_t addr);   // DM_VK_IMG_POOL_TEX: the texture an image handle at addr names, given its image table slot
 int vka_tex_img_pool_left(void);   // images the table has no room for: their IDs are looked for in the dispatch's buffers
 void vka_tex_img_pool_words(VkCommandBuffer cb, const uint32_t *words, size_t n);
 void vka_tex_handle_prefetch(VkCommandBuffer cb, const uint32_t *words, size_t n);
@@ -613,6 +619,7 @@ int vka_tbuf_pending(int id, uint8_t dim);           // first end the pass to fl
 void vka_tbuf_refresh(int id, uint8_t dim, VkCommandBuffer cb);   // copies buffer texture id's guest memory into its image (outside a render pass)
 VkImageView vka_tbuf_image_view(int id, uint8_t dim);   // that image's view (after vka_tbuf_refresh); VK_NULL_HANDLE = none
 void vka_tbuf_wrote(uint64_t addr, uint64_t n);     // GPU work that writes guest memory [addr, addr+n) was recorded (vka_tex.c gw_add): images of buffer textures over it are copied again at their next use
+void vka_tbuf_frame(uint64_t f);                    // frame f begins (vka_exec.c mtl_set_frame): every 60 frames the images of buffer textures unread for 300 go, and the longest unread over a limit
 int vka_tex_id_pending(int id);                     // texture ID id is registered and its image is not made yet (its first use records commands)
 int vka_tbuf_recopy(void); void vka_tbuf_refresh_force(int id, uint8_t dim, VkCommandBuffer cb);   // DM_VK_TBUF_RECOPY: each dispatch copies again (diagnostic)
 VkImageView vka_tex_id_view_rec(int id, VkCommandBuffer cb, uint8_t dim, int storage, VkImageLayout *layout);   // the same on the recording thread, through a memo (DM_VK_TEX_MEMO)
@@ -664,14 +671,22 @@ typedef struct vka_shader {
     struct vka_memu_sh *memu_d;         // a task / mesh shader drawn through compute: its layout and compute / vertex forms (vka_memu.c), made at its first draw
     uint8_t memu;                       // such a form itself: 1 a mesh shader as compute (the arena, records and push constant in its layout), 3 a task shader as compute (those
                                         // and the occlusion test's buffer, VKA_MEMU_OCC_BINDING), 2 a generated vertex shader (the arena)
+    uint8_t memu_pid;                   // a pixel shader's primitive ID for such draws (vka_memu_pid): 0 not looked at yet, 1 not read, 2 an int, 3 a uint, 4 cannot tell
+    uint64_t memu_locs;                 // the user locations it reads then; a generated vertex shader: those it writes
+    struct vka_shader *memu_next;       // a mesh or pixel shader's forms for a primitive ID the pixel shader reads (vka_memu.c), by key
     uint64_t chash;                     // its library entry's hash (vka_shlib_entry_hash), for the pipeline cache's stamp (vka_pso.c); 0 = not in the library
     vkrs_fb rs_fb;                      // PEANUTS (350): the 2D textures it fetches from or sizes by pixel (vkrs_spv_scan): the ones rs_fetch_fix brings to one scale
     uint8_t rs_fetch;                   // PEANUTS (350): it reads the support buffer's render_scale[1 + i], read only while DM_RES_SCALE is on
+    uint8_t n_tex_at; uint32_t tex_at[48];   // the same for the textures it samples through the pool table, every stage (their images are made before it runs: vka_tex_handle_prefetch)
+    uint8_t n_im_at, pool_rt; uint32_t im_at[16];   // the words of every image handle it picks at run time, read or written; pool_rt: all its textures and images are picked at run time, so its retype masks name tex_at (bits 0-47) and im_at (48-63)
+    uint8_t n_img_at; uint32_t img_at[16];   // a compute shader that picks its images at run time: the storage buffer words its image handles come from (binding << 8 | byte offset / 4: vka_spv_img_pool_src)
 } vka_shader;
 // An instanced variant's key (vka_draw.c's instanced runs): its base shader's key XOR this. It is no key of the shader library, and the variant depends on the uniform
 // binding it was made for, which a pipeline key does not record: the prewarm list records the base key and the binding instead (pwrec.inst)
 #define VKA_INST_KEY_XOR 0x494e5354494e5354ull
-static inline int vka_shader_is_variant(const vka_shader *s) { return s && s->e && s->key != s->e->key; }
+// (e->reserved, 0 in every library: 1 + the location in the entry of a pixel shader's form for a mesh program's primitive ID, vka_memu.c vka_memu_fs_of. Its key can be
+// recorded as it is, so it is no such variant; e->key stays the library's, which the profile's lists name)
+static inline int vka_shader_is_variant(const vka_shader *s) { return s && s->e && s->key != s->e->key && !s->e->reserved; }
 vka_shader *vka_inst_variant(vka_shader *s, uint32_t binding);   // the instanced variant of s for that binding (vka_draw.c), for the prewarm threads; NULL with DM_VK_INSTANCE off
 int vka_shader_variant_key(uint64_t key);   // 1 when a key is no library key but an instanced variant's (an older prewarm list's record), without a red line
 typedef struct { vka_shader *sh[VKA_NSTAGE]; unsigned bad; } vka_progsh;   // by NVN stage; bad: stages whose shader is refused (bit = NVN stage) or VKA_BAD_MISSING (their draws are skipped)
@@ -747,8 +762,8 @@ VkPipeline vka_gfx_pipeline(vka_shader *const sh[VKA_NSTAGE], const vka_layout *
 extern _Thread_local int vka_pso_wait;   // after vka_gfx_pipeline / vka_cs_pipeline_frame returned NULL: 1 when the pipeline is still being made in the background (the draw waits, no failure), 0 when it was refused
 int vka_prepare_compute_pipeline(vka_shader *cs, const vka_layout *lay);
 VkPipeline vka_cs_pipeline(vka_shader *cs, const vka_layout *lay);
-VkPipeline vka_cs_pipeline_frame(vka_shader *cs, const vka_layout *lay);   // a dispatch's: VK_NULL_HANDLE while the asynchronous threads make it (DM_VK_CS_ASYNC), the dispatch then skipped
-VkPipeline vka_cs_pipeline_img(vka_shader *cs, const vka_layout *lay, uint64_t umask, uint64_t smask);   // with vka_shader_img_module's module; VK_NULL_HANDLE = none (then the base one)
+VkPipeline vka_cs_pipeline_frame(vka_shader *cs, const vka_layout *lay, int may_skip);   // a dispatch's: VK_NULL_HANDLE while the asynchronous threads make it (DM_VK_CS_ASYNC), the dispatch then skipped
+VkPipeline vka_cs_pipeline_img(vka_shader *cs, const vka_layout *lay, uint64_t umask, uint64_t smask, int may_skip);   // with vka_shader_img_module's module; VK_NULL_HANDLE = none (then the base one)
 uint64_t vka_compute_cache_id(int *accepted);
 unsigned vka_compute_pass_list(uint64_t **keys, unsigned *resume, unsigned *skipped);   // remaining library keys after the verified prefix
 int vka_compute_pass_done(unsigned done, unsigned total, unsigned skipped);   // caller checkpoints first, then publishes the prefix including prior skips

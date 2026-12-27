@@ -30,7 +30,7 @@ typedef struct { uint64_t serial; p_set_rt rt; int has_rt; p_scissor sc; int has
 static qstate S;
 enum { NQS = 8 };
 static qstate g_qs[NQS]; static int g_nqs;
-enum { NCHUNK = 32 };
+enum { NCHUNK = 80, NCHUNK_SHORT = 32 };   // the parts a submission may have after its first (chunk); how many of its parts are cut at DM_VK_CHUNK draws, the later ones at twice that (part_draws)
 // pool: made at the slot's first use, destroyed when it is given back (slot_release); frame: the frame of its latest submission, whose number is in g_slot_seq (g_n_sub)
 static struct { VkCommandPool pool; VkCommandBuffer cb; uint64_t fence, frame; VkCommandBuffer x[NCHUNK]; VkFence vf; int vf_on; } g_slot[VKA_NSLOT];   // vf: set when its commit had no timeline signal (vf_on)   // x: the command buffers a submission goes on in once it hands its first part to the queue (chunk)
 static unsigned g_slot_k; static uint64_t g_slot_seq[VKA_NSLOT];   // the slot of the latest submission begun (mtl_sub_begin)
@@ -437,15 +437,16 @@ static void post_run(void *ops_, int n) {   // the completion thread, in submiss
         if (ops[i].kind == 2 && ops[i].v) {   // a segment timestamp: the completion time less the GPU time from this report to the last
             uint64_t back = (uint64_t)((double)(tmax - gq[q++]) * g_sq_ns); uint64_t tk = nvn_timestamp_from_ns(g > back ? g - back : 0), tt = ops[i].type;
             uint64_t rec[2] = {DM_GAME_RENDER_COND ? 0 : tk, tk}; (void)tt;
-            memcpy((void *)(uintptr_t)ops[i].addr, rec, sizeof rec); continue;
+            dm_guest_write_prepare((void *)(uintptr_t)ops[i].addr, sizeof rec); memcpy((void *)(uintptr_t)ops[i].addr, rec, sizeof rec); continue;
         }
-        if (ops[i].kind == 1) { volatile uint32_t *v = (volatile uint32_t *)(uintptr_t)ops[i].addr; if (ops[i].mode == NVN_EVENT_SIGNAL_MODE_ADD) *v += ops[i].v; else *v = ops[i].v;
+        // every guest store below is announced first, as oq_done's is: unannounced, it faulted on a write-protected page and released the run of pages around it
+        if (ops[i].kind == 1) { volatile uint32_t *v = (volatile uint32_t *)(uintptr_t)ops[i].addr; dm_guest_write_prepare((void *)v, sizeof *v); if (ops[i].mode == NVN_EVENT_SIGNAL_MODE_ADD) *v += ops[i].v; else *v = ops[i].v;
                                 vka_qtrace(QT_LAND, 0, vka_done(), 0, ops[i].mode, ops[i].v, *v, 0, v); }
         else {
             // A timestamp report's counter: the time, or 0 under render_cond (as on the GPU, nvn_mtl.m rc_value). Samples passed not counted (oq_report: DM_VK_OCCLUSION=0, no query
             // pool, no reset before it, no GPU): 1, so occlusion culling keeps everything visible
             uint64_t t = ops[i].type, rec[2] = {t == NVN_COUNTER_TYPE_TIMESTAMP || t == NVN_COUNTER_TYPE_TIMESTAMP_TOP ? (DM_GAME_RENDER_COND ? 0 : ticks) : t == NVN_COUNTER_TYPE_SAMPLES_PASSED ? 1 : 0, ticks};
-            memcpy((void *)(uintptr_t)ops[i].addr, rec, sizeof rec);
+            dm_guest_write_prepare((void *)(uintptr_t)ops[i].addr, sizeof rec); memcpy((void *)(uintptr_t)ops[i].addr, rec, sizeof rec);
         }
     }
     free(ops);
@@ -687,7 +688,11 @@ void vka_rp_sub_begin(uint64_t reserved) {   // PEANUTS: known before texture pr
     vka_gbar_cb(g_cb);   // the game's barriers between dispatches (vka_gbar.c) follow this command buffer
     if (ts_init()) {
         qf.reset(g_cb, g_qp, k * QPS, QPS); qf.write(g_cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, g_qp, k * QPS);
-        g_slot_frame[k] = g_frame; g_slot_ts[k] = 1; g_slot_parts[k] = 1; g_part_seen = 0; gpu_tag_begin(g_frame);
+        // The frame the GPU time goes to (mtl_gpu_ms: the frame step's GPU cost, the [longframe] lines, the GPU clock floor, the ADPF reports) is the frame the game
+        // submitted this in (g_job_frame), not the frame the game is at when the replay worker gets to it. The worker runs a frame behind, so two submissions recorded
+        // while the game was at one frame were both counted there and the frame before got none. DM_VK_GPU_TIME_JOB=0 (live, a kill switch): the frame at recording
+        uint64_t gf = g_job_frame_set && VKA_ENV("DM_VK_GPU_TIME_JOB", 1) ? g_job_frame : g_frame;
+        g_slot_frame[k] = gf; g_slot_ts[k] = 1; g_slot_parts[k] = 1; g_part_seen = 0; gpu_tag_begin(gf);
         g_sq_n = 0; g_sq_base = (int)k * SEGQ; g_slot_nq[k] = 0; if (!++g_sh_seq) g_sh_seq = 1; atomic_store(&g_slot_use[k], g_sh_seq);
         if (seg_ts() && !g_sqp) {
             VkQueryPoolCreateInfo ci = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = VKA_NSLOT * SEGQ};
@@ -778,6 +783,11 @@ static void chunk(void) {
     vka_draw_cb_switch(g_cb); vka_gp_part(g_cb);
     g_chunk_d0 = g_stat_draws; g_n_chunks++;
 }
+// How many draws the part in progress takes before it is cut, for n = DM_VK_CHUNK or DM_VK_CHUNK_PASS: n in the first NCHUNK_SHORT parts, 2n in the later ones. Once no part is
+// left, all that follows is one part, which the GPU gets only when the recording ends. With 32 parts of 150 draws that part began at draw 4,800: in the long frames of Animal
+// Crossing: New Horizons at 6,800 draws the GPU waited 5 to 6 ms for the recording (0.7 ms with DM_VK_CHUNK=250, 27 parts; issue #3294). 32 parts of 150 draws and 48 of 300 go
+// as far as 32 of 600 did, 19,200 draws. Not above 300: Turnip draws a pass of 320 draws or more in tile memory, where a pass that reads its own attachment goes wrong (#1358)
+static uint64_t part_draws(int n) { return g_nx < NCHUNK_SHORT ? (uint64_t)n : 2 * (uint64_t)n; }
 // PEANUTS: DM_VK_CHUNK_PASS's default, on its own line to change after a wider comparison: 150 since 2026-11-21 (was 600), measured only on Breath of the Wild with
 // Turnip (see DM_VK_CHUNK above). Each in-pass split ends the pass and opens it again with loadOp LOAD, a store and a load of its targets on a tiler, in every game
 #define VKA_CHUNK_PASS_DEFAULT 150   // PEANUTS: DM_VK_CHUNK_PASS default
@@ -796,11 +806,11 @@ static inline void chunk_check(void) {
     }
     if (!g_cb || g_nx >= NCHUNK) return;   // no part left: chunk() would do nothing and leave the draw count, so every later draw would end its pass
     uint64_t in = g_stat_draws - g_chunk_d0;
-    if (g_chunk_draws > 0 && in >= (uint64_t)g_chunk_draws && vka_rp_split_ok(&S.rt, S.has_rt)) { vka_rp_end(); chunk(); return; }
+    if (g_chunk_draws > 0 && in >= part_draws(g_chunk_draws) && vka_rp_split_ok(&S.rt, S.has_rt)) { vka_rp_end(); chunk(); return; }
     // CHERRY 313: on an ARM GPU (vendor 0x13B5: ARM's driver and PanVK) the in-pass split is off by default: each split stores and reloads the pass's targets on
     // the tiler (peanuts-native-mali's DM_VK_MALI_ARCH_OPT); the split at pass boundaries (DM_VK_CHUNK) stays. DM_VK_CHUNK_PASS still wins; other GPUs unchanged
     int cp = VKA_ENV("DM_VK_CHUNK_PASS", V.props.vendorID == 0x13B5 ? 0 : VKA_CHUNK_PASS_DEFAULT);   // PEANUTS: the default above
-    if (cp > 0 && in >= (uint64_t)cp && vka_rp_open_for(&S.rt, S.has_rt)) {
+    if (cp > 0 && in >= part_draws(cp) && vka_rp_open_for(&S.rt, S.has_rt)) {
         uint32_t w = 0, h = 0; int dep = vka_rp_depth(&w, &h);
         if ((uint64_t)w * h >= (16ull << 20)) return;   // a 6400x6400 ink map costs ~400 MB to store and load on a tiler: never split it mid-pass for chunking
         if (VKA_ENV("DM_VK_PARTLOG", 0)) VLOG("part split inside a pass of %ux%u%s", w, h, dep ? " with depth" : "");
@@ -815,6 +825,7 @@ enum { NCARRY = 64 };
 static carry_t g_carry[NCARRY]; static int g_ncarry;
 static pop *carry_take(uint64_t fence, uint64_t signal, pop *ops, int *n) {
     if (!signal) {
+        if (!*n) return NULL;   // An empty batch would stay in g_carry when a covering signal finds no effects to collect.
         // A counter report's segment timestamp (kind 2, v: its query in the slot's range, q0: the slot's use) is read when the effects run, which can be after the slot is
         // reused (it waits for its own fence, not the timeline): sh_save keeps the slot's results at its reuse. (Before 2026-11-12 such a report took the completion time, the
         // same for every report carried to one signal: a game reading the GPU time between two of them read 0 ms, Ocarina of Time's dynamic resolution with the GPU waits on)
@@ -920,9 +931,14 @@ static uint64_t sub_commit(uint64_t reserved, int has_sig, uint64_t signal) {
         static _Atomic int nred; if (atomic_fetch_add(&nred, 1) < 8) VRED("submission %llu: %d (its effects run without the GPU)", (unsigned long long)fence, r);
         vka_qtrace(QT_SUBMIT_ERR, S.serial, fence, 0, (uint32_t)r, 0, 0, 0, NULL);
         VkResult sr = VK_SUCCESS;
-        if (signal) {
-            pthread_mutex_lock(&V.qmu);   // signalled by the host: later submissions may wait for it
-            sr = vka_hung() ? VK_ERROR_DEVICE_LOST : vka_host_signal(V.tl, signal);
+        // Later submissions and SyncWaits may wait for its value: an empty batch signals it once the GPU work queued before it is done. A host signal at once would pass
+        // that work (an early SyncWait, scratch and staging reused while read; VUID-VkSemaphoreSignalInfo-value-03259), so the host signals only after the queue is idle
+        if (signal) sr = vka_hung() ? VK_ERROR_DEVICE_LOST : vka_submit(VK_NULL_HANDLE, signal, 0, NULL, NULL, NULL, VK_NULL_HANDLE);
+        if (signal && sr && !vka_hung()) {
+            VRED_ONCE("submission %llu: its timeline value %llu not queued either (%d): signalled by the host once the queue is idle", (unsigned long long)fence, (unsigned long long)signal, sr);
+            vka_queue_idle();
+            pthread_mutex_lock(&V.qmu);
+            sr = vka_host_signal(V.tl, signal);
             if (!sr && signal > V.tl_queued) __atomic_store_n(&V.tl_queued, signal, __ATOMIC_RELEASE);
             pthread_mutex_unlock(&V.qmu);
         }
@@ -952,7 +968,10 @@ int mtl_wait_acq(uint64_t fence, uint64_t timeout_ns) { return vka_wait_done(fen
 void mtl_finish(void) { vka_wait_done(vka_fence_last(), UINT64_MAX); }
 void mtl_present_flush(void);
 void vka_pso_pause(int on);
-void mtl_drain(void) { vka_pso_pause(1); vka_pso_save(1); mtl_present_flush(); mtl_finish(); if (vka_ok()) vka_queue_idle(); }
+// The pipeline threads are paused last, once nothing submitted is left to replay. A draw or dispatch that is not skipped waits for a pipeline another thread has taken or
+// queued (vka_pso.c vka_gfx_pipeline_now, busy_wait): with the threads paused first it was never made, and this wait, on the app's UI thread, did not end. A submission
+// still queued also lifts the pause as it begins (vka_rp_sub_begin). The save stays first: the drain can take as long as a compile, and the app may be stopped meanwhile
+void mtl_drain(void) { vka_pso_save(1); mtl_present_flush(); mtl_finish(); if (vka_ok()) vka_queue_idle(); vka_pso_pause(1); }
 
 // ---------- Buffers ----------
 static void buf_copy(uint64_t src, uint64_t dst, uint64_t n) {

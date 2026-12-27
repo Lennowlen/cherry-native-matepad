@@ -85,6 +85,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     private boolean input, started;
     private boolean clean;   // the saved clean picture: stats, log, tag, controls and the panel strip hidden together
     private InputManager inputManager;
+    private UsbPad usbPads;   // wired Xbox 360 kind of controllers Android makes no gamepad of (UsbPad)
     private AudioManager audio;
     private AudioFocusRequest focus;
     private final AudioFocus focusState = new AudioFocus();
@@ -931,6 +932,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         Profile prof = Profile.of(id);
         // (EVOLVED: 274 §4 — Console mode and Resolution scale come from GameDisplay.env for every game, Switch 1 included: Peanuts' ScreenMode / ResScale lines are not added)
         EldenSettings.env(this, id, env);
+        WitcherSettings.env(this, id, env);
         if (prof != null) env.addAll(prof.resolutionEnv(Prefs.startWindow(this, id)));   // a Resolution preset's window, else Game resolution's (Prefs.startWindow, ResPresets)
         // 328: a guest Vulkan game (Hades): the host passes its Vulkan to the phone's driver only with DM_GUEST_VULKAN=<title ID> (vka_guest.c), as Peanuts' launcher did;
         // only for the profile's main build (PN_BUILD_ID, when known)
@@ -1547,7 +1549,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
             if (r != 0) throw new IOException("the host did not start (" + r + (r == -1 ? ": a start was already tried in this process" : "") + ")");
             // Rumble (Game settings, Settings) once the host has its environment and the log (Native.start): its DM_RUMBLE / DM_RUMBLE_GAIN are read then, and the
             // setup lines reach the game's log. Pads registered before get their vibrator now
-            if (Prefs.rumble(this, id)) { rumble = new Rumble(this); if (!rumble.start()) rumble = null; else for (int p : pads) rumble.route(p); }
+            if (Prefs.rumble(this, id)) startRumble();
             // Whether this game picks its own frame rate (the host's cap status: no rate it can hold), remembered for its Game settings, which then offer no cap.
             // Read once the game has run a while (the host finds the game's limiter after it starts); the in-game panel updates it too
             ui.postDelayed(this::noteOwnRate, 30000);
@@ -1577,7 +1579,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
                 android.widget.Toast.makeText(this, Tx.s(R.string.game_environment_lines, msg), android.widget.Toast.LENGTH_LONG).show();
             }
             if (testSave != null) Native.note("[nxlaunch] test app: DM_SAVE from env-" + id + ".txt: " + testSave);
-            Native.note("frame generation: " + (Lsfg.on(this, titleId()) ? "on" : "off") + (Lsfg.own(this, titleId()) ? " (this game's own setting)" : " (Settings' default)") + "; " + Lsfg.note);
+            Native.note("frame generation: " + (Lsfg.on(this, titleId()) ? "on, " + FrameGenChoice.backend(Lsfg.generator(this, titleId())) : "off") + (Lsfg.own(this, titleId()) ? " (this game's own setting)" : " (Settings' default)") + "; " + Lsfg.note);
             if (Prefs.ramSaverLevel(this, id) == 2) Native.note("RAM saver: Strong (DM_VK_RAM_SAVER=2); frame generation " + (Lsfg.on(this, titleId()) ? "on" : "off"));
             Native.note(gpuNote + " (picked in the launcher; a DM_VK_DRIVER line in env.txt wins, the host's [vk] driver line says which ran)");
             Native.note(Recommend.logLine(Prefs.recStates(this, id)));   // each recommended setting with its value and source (yours / recommended / default); env.txt lines come later and win
@@ -1652,11 +1654,16 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     void rumble(boolean on) {
         Prefs.rumble(this, titleId(), on);
         if (!started) return;
-        if (rumble == null && on) {
-            Rumble r = new Rumble(this);
-            if (r.start()) { rumble = r; for (int p : pads) r.route(p); }
-        }
+        if (rumble == null && on) startRumble();
         if (rumble != null) { rumble.mute(!on); Native.note("rumble: " + (on ? "on" : "off") + " (the in-game panel)"); }
+    }
+    /** The only place that makes the Rumble, for the game's start and the panel: the motors of a controller read over USB (UsbPad) are no Android vibrator, so it must be told of them */
+    private void startRumble() {
+        Rumble r = new Rumble(this);
+        r.own(d -> usbPads == null ? null : usbPads.motor(d));
+        if (!r.start()) return;
+        rumble = r;
+        for (int p : pads) r.route(p);
     }
 
     /** The in-game panel's Player 1 choice: the gamepads connected, the one on player 1 (null: none) */
@@ -1762,6 +1769,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         if (rumble != null) rumble.stopAll();
         if (padMotion != null) { padMotion.release(); padMotion = null; }
         if (inputManager != null) inputManager.unregisterInputDeviceListener(this);
+        if (usbPads != null) { usbPads.stop(); usbPads = null; }
         if (audio != null) {
             if (focus != null) audio.abandonAudioFocusRequest(focus);
             if (route != null) { audio.unregisterAudioDeviceCallback(route); route = null; }
@@ -1918,8 +1926,18 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         java.util.List<PadOrder.Pad> now = new java.util.ArrayList<>();
         for (int id : inputManager.getInputDeviceIds()) { InputDevice d = InputDevice.getDevice(id); if (gamepadLike(d)) now.add(pad(d)); }
         order.start(now);   // best first: an external controller is player 1 before a phone's own gamepad-like device (PadOrder)
+        usbPads = new UsbPad(this, ui, new UsbPad.Host() {   // after the order: a USB controller connected now joins as one plugged in during the game
+            @Override public void connected(PadOrder.Pad p) { if (order != null) order.connected(p); }
+            @Override public void key(KeyEvent e) { dispatchKeyEvent(e); }
+            @Override public void motion(MotionEvent e) { dispatchGenericMotionEvent(e); }
+            @Override public void gone(int id) { onInputDeviceRemoved(id); }
+        });
+        usbPads.start();
         Native.motionRotation(dev.nxnative.android.Compat.display(this).getRotation());
         if (resumedNow && !paused) { Native.motionStart(); padMotion.resume(); }   // the screen was resumed before the game started (onResume then did nothing): the sensors start here
+        // Home or the screen off while the start waited (the readiness check, the mods): onStop had no host to tell, and the game would run on behind the home screen (Peanuts PR 3990).
+        // Not a build's preparation boot (ShaderCapture): it runs on with the screen off as the build does, and the build ends it
+        if (stopped && !dev.peanuts.build.ShaderCapture.active(this)) Native.lifecycle(1);
         audio = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
         focus = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
                 .setAudioAttributes(new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_GAME).setContentType(AudioAttributes.CONTENT_TYPE_UNKNOWN).build())
@@ -2080,6 +2098,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
      * while the panel takes the controller (their releases go to the panel)
      */
     private void releaseGameInput() {
+        if (controls != null) controls.releaseTimed();
         if (!input) return;
         for (Map.Entry<Integer, HashSet<Integer>> d : gameKeys.entrySet()) for (int k : d.getValue()) Native.key(d.getKey(), k, false);
         gameKeys.clear();
@@ -2144,8 +2163,10 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
 
     @Override public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
+        if (usbPads != null) usbPads.focus(hasFocus);
+        if (hasFocus && input) for (int id : pads) padSetup(id);   // back from the Controllers page: its changes
         if (hasFocus) immersive();   // the bars come back after a dialog, the keyboard or the notification shade
-        else combo.reset();   // a dialog or the background: the combination's keys may come up elsewhere
+        else { combo.reset(); if (controls != null) controls.releaseTimed(); }   // a dialog or the background: the combination's keys may come up elsewhere
         // Gamepad sticks, triggers and a DualShock's d-pad (hat axes) come as joystick motion events, which Android batches by default and hands over at the window's next
         // frame (Choreographer): up to one display refresh late (16.7 ms at 60 Hz), later when the main thread is busy then. Unbuffered, each reaches onGenericMotionEvent
         // and the host (Native.axes) as it arrives; the game reads it at its next input read. Button presses (key events) were never batched. Asked of the window's root
@@ -2156,7 +2177,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     @Override public void onTopResumedActivityChanged(boolean top) { super.onTopResumedActivityChanged(top); topResumed = top; if (top) dev.peanuts.Companion.gameOnTop(this); else if (started) pinStart(); }   // PEANUTS: back in front (Recents may have moved it to another display): the game goes back to its display, the companion where it belongs (#183)
     @Override protected void onStart() {
         super.onStart();
-        if (!started) return;
+        if (!started) { stopped = false; hostInBackground = false; return; }   // back before the game started: it starts on the screen, and there is nothing to pause
         // back from the background: stays suspended (4 before 2, so the host never lets it run in between) until the tap
         if (stopped && !paused && Prefs.pauseOnReturn(this, titleId()) && !getIntent().getBooleanExtra("no_pause", false)) {
             paused = true; Native.lifecycle(4);
@@ -2190,7 +2211,9 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         super.onPause();
     }
     @Override protected void onStop() {
-        if (started) { stopped = true; if (!isChangingConfigurations()) hostInBackground = true; Native.lifecycle(1); }
+        stopped = true;   // also before the start, which can end while the screen is away: hostSetup() then tells the host
+        if (!isChangingConfigurations()) hostInBackground = true;
+        if (started) Native.lifecycle(1);
         if (!isChangingConfigurations()) dev.peanuts.Companion.away();   // PEANUTS: Home or another app is in front: the companion's window leaves the second display (a Presentation outlives its activity's stop)
         super.onStop();
     }
@@ -2216,7 +2239,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         return d != null && !d.isVirtual() && (d.supportsSource(InputDevice.SOURCE_GAMEPAD) || d.supportsSource(InputDevice.SOURCE_JOYSTICK));
     }
     /** What PadOrder ranks a device by: external, gamepad buttons with a stick, a vendor ID; never its name */
-    private static PadOrder.Pad pad(InputDevice d) {
+    static PadOrder.Pad pad(InputDevice d) {
         boolean[] keys = d.hasKeys(KeyEvent.KEYCODE_BUTTON_A, KeyEvent.KEYCODE_BUTTON_B);
         boolean full = keys[0] && keys[1] && d.getMotionRange(MotionEvent.AXIS_X, InputDevice.SOURCE_JOYSTICK) != null
                 && d.getMotionRange(MotionEvent.AXIS_Y, InputDevice.SOURCE_JOYSTICK) != null;
@@ -2239,6 +2262,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
             for (int id : pads) { int p = Native.devicePlayer(id); Integer was = padPlayer.put(id, p); if (was != null && was != p) moved = true; }
             padPlayer.keySet().retainAll(pads);
             if (moved && rumble != null) rumble.reroute(pads);
+            if (usbPads != null) usbPads.lights();
             ui.postDelayed(this, 1000);
         }
     };
@@ -2254,9 +2278,18 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         if (order != null) order.removed(id);
         if (pads.remove(id)) controls.setGamepad(!pads.isEmpty());
     }
+    /** The controller's own setup (the Controllers page) to the host: its buttons, dead zones, ranges and inverted axes */
+    private void padSetup(int id) {
+        InputDevice d = InputDevice.getDevice(id);
+        if (d == null) return;
+        dev.peanuts.controllers.PadSetup s = dev.peanuts.controllers.PadPrefs.get(this, d);
+        Native.deviceSetup(id, s.map, s.dzLeft, s.dzRight, s.rangeLeft, s.rangeRight, s.invert());
+    }
     private void padConnected(int id) {
-        if (!pads.add(id)) return;
-        controls.setGamepad(true);
+        boolean first = pads.add(id);
+        controls.setGamepad(true);   // each input: a touch may have brought the on-screen controls back since
+        if (!first) return;
+        padSetup(id);
         if (rumble != null) rumble.route(id);
         if (padMotion != null) padMotion.attach(id);
     }
@@ -2294,9 +2327,10 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         }
         // Back from the phone and keyboard keys stay with the launcher: the host takes only pad buttons
         // A device without a player gets one from its first pad key (PadOrder.active: a phone's own gamepad-like device that never sends one takes none)
-        if (input && gamepad(e.getSource()) && e.getDevice() != null && !e.getDevice().isVirtual()
+        PadOrder.Pad usb = usbPads == null ? null : usbPads.pad(e.getDeviceId());   // a controller Peanuts reads over USB (UsbPad): no Android device
+        if (input && gamepad(e.getSource()) && (usb != null || e.getDevice() != null && !e.getDevice().isVirtual())
                 && (e.getAction() == KeyEvent.ACTION_DOWN || e.getAction() == KeyEvent.ACTION_UP)
-                && (order.plays(e.getDeviceId()) || e.getAction() == KeyEvent.ACTION_DOWN && padKey(e.getKeyCode()) && order.active(pad(e.getDevice())))
+                && (order.plays(e.getDeviceId()) || e.getAction() == KeyEvent.ACTION_DOWN && padKey(e.getKeyCode()) && order.active(usb != null ? usb : pad(e.getDevice())))
                 && Native.key(e.getDeviceId(), e.getKeyCode(), e.getAction() == KeyEvent.ACTION_DOWN)) {
             HashSet<Integer> held = gameKeys.computeIfAbsent(e.getDeviceId(), x -> new HashSet<>());
             if (down) held.add(k); else held.remove(k);
@@ -2327,13 +2361,15 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         if (dev.peanuts.build.ShaderCapture.active(this)) return true;   // PEANUTS: no gameplay input during preparation
         if (InGamePanel.menuMotion(this, e)) return true;   // 296: the stick moves the game menu's selection
         if (panel != null && panel.isOpen() && (e.getSource() & InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK) return panel.padMotion(e);   // the panel's, never the game's
-        if (!input || panel.isOpen() || paused || (e.getSource() & InputDevice.SOURCE_JOYSTICK) != InputDevice.SOURCE_JOYSTICK || e.getAction() != MotionEvent.ACTION_MOVE || e.getDevice() == null)
+        PadOrder.Pad usb = usbPads == null ? null : usbPads.pad(e.getDeviceId());   // a controller Peanuts reads over USB (UsbPad): no Android device, its axes are its reports'
+        if (!input || panel.isOpen() || paused || (e.getSource() & InputDevice.SOURCE_JOYSTICK) != InputDevice.SOURCE_JOYSTICK || e.getAction() != MotionEvent.ACTION_MOVE || e.getDevice() == null && usb == null)
             return super.onGenericMotionEvent(e);
-        int[] have = axesOf(e.getDevice(), e.getSource());
+        int[] have = usb != null ? Xbox360Report.AXES : axesOf(e.getDevice(), e.getSource());
         for (int i = 0; i < have.length; i++) axisValues[i] = e.getAxisValue(have[i]);
         // A device without a player gets one when a stick or trigger is pushed past half (PadOrder.wakes), not from a resting stick's noise
-        if (!order.plays(e.getDeviceId()) && !(gamepadLike(e.getDevice()) && PadOrder.wakes(axisValues, have.length) && order.active(pad(e.getDevice()))))
+        if (!order.plays(e.getDeviceId()) && !((usb != null || gamepadLike(e.getDevice())) && PadOrder.wakes(axisValues, have.length) && order.active(usb != null ? usb : pad(e.getDevice()))))
             return super.onGenericMotionEvent(e);
+        if (pads.contains(e.getDeviceId()) && PadOrder.wakes(axisValues, have.length)) controls.setGamepad(true);   // a stick hides them again as a button does
         return Native.axes(e.getDeviceId(), have, axisValues) || super.onGenericMotionEvent(e);   // the host reads have.length values
     }
 

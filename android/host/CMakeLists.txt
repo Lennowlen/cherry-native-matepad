@@ -111,6 +111,29 @@ if(NX_LSFG)
   endif()
 endif()
 
+# ZeroFG frame generation (dm/third_party/zerofg, ZeroFG 1.3.0, used under Apache-2.0: android/NOTICE.md), the generator that needs no Lossless.dll (vka_fg_zerofg.c,
+# DM_FG_BACKEND). On by default; -DNX_ZEROFG=OFF (Gradle -PnxZerofg=false) leaves it out. It rides on the LSFG path's pacing (lsfg/lsfg_pacer.c), so NX_LSFG=OFF leaves it
+# out too. Only its shipped SPIR-V is used (ZEROFG_PREBUILT_SHADERS forced ON): no glslang or spirv-opt runs, whatever the build machine has on its PATH
+option(NX_ZEROFG "ZeroFG frame generation (dm/third_party/zerofg)" ON)
+if(NX_ZEROFG AND NOT NX_LSFG)
+  message(STATUS "NX_ZEROFG needs NX_LSFG (the shared pacer): ZeroFG left out")
+  set(NX_ZEROFG OFF)
+endif()
+if(NX_ZEROFG)
+  enable_language(CXX)
+  set(ZEROFG_PREBUILT_SHADERS ON CACHE STRING "Use the shipped SPIR-V in shaders/prebuilt: AUTO, ON or OFF" FORCE)
+  set(ZEROFG_VULKAN_HEADERS_DIR ${TP}/vulkan-headers/include CACHE PATH "The Vulkan headers (no find_package(Vulkan); vulkan.h itself is the NDK's)" FORCE)
+  add_subdirectory(${TP}/zerofg ${CMAKE_CURRENT_BINARY_DIR}/zerofg EXCLUDE_FROM_ALL)
+  target_compile_options(zerofg PRIVATE -O2 -w -fvisibility=hidden)   # third-party code, as the others here
+  list(APPEND GFX_C ${GFX}/vk_android/zerofg/zerofg_c.cc)
+endif()
+function(nxhost_zerofg tgt)
+  if(NX_ZEROFG)
+    target_compile_definitions(${tgt} PRIVATE NX_ZEROFG)
+    target_link_libraries(${tgt} PRIVATE zerofg::zerofg)
+  endif()
+endfunction()
+
 # libvpx (VP8 / VP9 movies), as the Makefile builds it: its arm64 configuration is plain NEON C
 file(GLOB_RECURSE VPX_C CONFIGURE_DEPENDS ${TP}/libvpx/*.c)
 add_library(vpx STATIC ${VPX_C})
@@ -148,6 +171,7 @@ function(nxhost_add tgt game)
                         ${HOST}/android/input_map.c ${HOST}/android/jni_android.c)
   endif()
   add_library(${tgt} SHARED ${sources} ${GFX_C} ${ASM_OUT} ${GAME_H})
+  nxhost_zerofg(${tgt})
   if(game STREQUAL "generic")
     set(defaults ${CMAKE_CURRENT_SOURCE_DIR}/generic)
     add_custom_command(OUTPUT ${GAME_H}
@@ -239,6 +263,9 @@ target_compile_options(hook_impl PRIVATE -O2 -w)
 # Each driver namespace preloads hook_impl, not main_hook. Its Binder annotation
 # must be in that namespace's global lookup group to satisfy a driver's imports.
 target_link_options(hook_impl PRIVATE -Wl,-z,global)
+# 353 (issue 42): linkernsbypass defines global pointers named android_get_exported_namespace, android_link_namespaces and android_link_namespaces_all_libs.
+# Exported from a -z global library, they shadowed the system's functions of those names for the driver loader (Android 10: Turnip crashed). Keep them local.
+target_link_options(hook_impl PRIVATE -Wl,--exclude-libs,libnx_linkernsbypass.a)
 set_target_properties(hook_impl PROPERTIES CXX_VISIBILITY_PRESET hidden)
 target_link_libraries(hook_impl PRIVATE nx_linkernsbypass android log dl)
 add_library(main_hook SHARED ${ADT}/src/hook/main_hook.c)

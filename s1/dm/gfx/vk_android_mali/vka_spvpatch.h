@@ -10,6 +10,7 @@ uint32_t *vka_spv_vin_retype(const uint32_t *w, size_t nw, uint32_t umask, uint3
 // Subgroup operations and built-ins rewritten as subgroups of one invocation, for a stage the device runs none in (vka_spvpatch.c). A malloc'd copy (*out_nw words,
 // *changed = 1), NULL with err empty when the module has none, NULL with the reason in err when it cannot be rewritten
 uint32_t *vka_spv_subgroup_single(const uint32_t *w, size_t nw, size_t *out_nw, int *changed, char *err, size_t errn);
+uint32_t *vka_spv_subgroup_single_zero(const uint32_t *w, size_t nw, size_t *out_nw, int *changed, char *err, size_t errn);   // a shuffle from another lane reads 0
 // 1 when module w (nw words) decorates BuiltIn SubgroupId or NumSubgroups: it addresses whole subgroups, which vka_spv_subgroup_single leaves as the device has them
 int vka_spv_subgroup_rows(const uint32_t *w, size_t nw);
 // A geometry shader's memory writes, counted (the return; -1 with err on failure) and, with out and a count above 0, the module with each of them made only by the run of
@@ -151,3 +152,11 @@ uint32_t *vka_spv_clip_inject_fs(const uint32_t *w, size_t nw, uint32_t loc, uin
 // Vulkan 1.1 Legacy device, or a driver that does not report it): every NonUniform decoration, the ShaderNonUniform and sampled / storage image array NonUniform
 // indexing capabilities, and SPV_EXT_descriptor_indexing when no other capability of it is left. In place (the module only shrinks): returns the new word count
 size_t vka_spv_drop_nonuniform(uint32_t *w, size_t nw);
+
+// PEANUTS(mali-port HL): rewrite STORAGE_TEXEL_BUFFER bindings (Dim=Buffer, Format=R32ui) in set `set` whose bits are set in `bind_mask`
+// and which are accessed exclusively via OpImageTexelPointer (+ OpAtomic*) and optional OpImageQuerySize into StorageBuffer runtime arrays
+// (`struct { uint data[]; }`). Works around Mali-G925 r49p1 truncating OpImageTexelPointer coordinates on Buffer images mod 65536.
+// Returns malloc'd SPIR-V (*out_nw words) and sets *out_mask to rewritten binding bits; NULL with *out_mask=0 and err empty when nothing matches.
+uint32_t *vka_spv_tbuf_atomic_ssbo(const uint32_t *w, size_t nw, uint32_t set, uint64_t bind_mask, size_t *out_nw, uint64_t *out_mask, char *err, size_t errn);
+// Remove the translator's unused trailing CullDistance from per-vertex blocks in place. Returns the new word count, unchanged if it may be read or written.
+size_t vka_spv_trim_cull(uint32_t *w, size_t nw);

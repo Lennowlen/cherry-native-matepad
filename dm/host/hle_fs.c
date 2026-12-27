@@ -156,7 +156,7 @@ static int dm_fs_test_fail(const char *pt) {
     return 0;
 }
 static int in_txn_dir(const char *hp) { return save_txn_from_path(hp); }
-static int rm_tree(const char *p);
+static int rm_tree(const char *p), rm_guest_tree(const char *hp);
 // A leftover of an earlier transaction (.work, .new, .re) goes before its name is used again. One that cannot be deleted is renamed to <path>.stale-<n> instead: the
 // transaction needs the name, not the bytes, and a rename needs only the folder the save is in. Android: a save copied in over adb belongs to `shell`, and the app may
 // not delete the files in its folders; the version the first commit swapped out then stayed as .new, every later commit was refused, and the next start mounted the
@@ -186,7 +186,8 @@ static int sync_tree(const char *p) {
     if (!S_ISDIR(st.st_mode)) { int fd = open(p, O_RDONLY | O_CLOEXEC); if (fd < 0) return -1; int r = fsync(fd), e = errno; close(fd); errno = e; return sync_ok(r) ? 0 : -1; }
     DIR *d = opendir(p); if (!d) return -1;
     struct dirent *e; char c[1100]; int rc = 0;
-    while (!rc && (e = readdir(d))) {
+    while (!rc) {
+        errno = 0; if (!(e = readdir(d))) { if (errno) rc = -1; break; }   // only a clean end of the listing counts as one
         if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
         if (snprintf(c, sizeof c, "%s/%s", p, e->d_name) >= (int)sizeof c) { errno = ENAMETOOLONG; rc = -1; break; }
         rc = sync_tree(c);
@@ -195,8 +196,8 @@ static int sync_tree(const char *p) {
 }
 // Whether a save swap journal (plat_rename_swap's file-level fallback: <save>.pend1 / .pend2) stands beside the save
 static int swap_journal_left(const char *b) {
-    char m[1100]; snprintf(m, sizeof m, "%s.pend1", b); if (!access(m, F_OK)) return 1;
-    snprintf(m, sizeof m, "%s.pend2", b); return !access(m, F_OK);
+    char m[1100]; snprintf(m, sizeof m, "%s.pend1", b); if (!access(m, F_OK) || (errno != ENOENT && errno != ENOTDIR)) return 1;   // cannot tell: taken as there
+    snprintf(m, sizeof m, "%s.pend2", b); return !access(m, F_OK) || (errno != ENOENT && errno != ENOTDIR);
 }
 // Reads and checks a RomFS image's header and index; NULL (and a red line) when it is not a complete image. A NUP container package
 // ("<file>.nup[:<selector>]", nup_image.h, android/NUP.md) opens as an image too
@@ -807,7 +808,8 @@ HLE_FORCE("_ZN2nn2fs17MountCacheStorageEPKci", "fsp-srv; cache storage → host 
     char b[1100]; cache_dir(index, b, sizeof b); mkdir(b, 0755); return mount(name, b, 0);
 }
 HLE_FORCE("_ZN2nn2fs18DeleteCacheStorageEi", "fsp-srv; cache storage → deletes the host directory", Result, h_fs_DeleteCache, int index) {
-    char b[1100]; rm_tree(cache_dir(index, b, sizeof b)); return RES_OK;
+    PATH_LOCK();
+    char b[1100]; rm_guest_tree(cache_dir(index, b, sizeof b)); return RES_OK;
 }
 HLE_FORCE("_ZN2nn2fs17MountCacheStorageEPKc", "fsp-srv; cache storage 0 → host directory (SDK 11 one-argument form, Monster Hunter Rise)", Result, h_fs_MountCache0, const char *name) { return h_fs_MountCache(name, 0); }
 // Save data size (Monster Hunter Rise, SDK 11): the save directory has no size of its own, so it reports 256 MB of data and journal, more than a game asks for; extending succeeds without doing anything
@@ -1347,6 +1349,10 @@ HLE_FORCE("_ZN2nn2fs15GetFileOpenModeENS0_10FileHandleE", "fsp-srv; the open mod
 #include <sys/syscall.h>
 #endif
 unsigned long long ZSTD_getFrameContentSize(const void *src, size_t src_size);
+typedef struct ZSTD_DCtx_s ZSTD_DCtx;
+ZSTD_DCtx *ZSTD_createDCtx(void);
+size_t ZSTD_freeDCtx(ZSTD_DCtx *c), ZSTD_decompress_usingDict(ZSTD_DCtx *c, void *dst, size_t dst_cap, const void *src, size_t src_size, const void *dict, size_t dict_size);
+unsigned ZSTD_getDictID_fromFrame(const void *src, size_t src_size);
 static const uint8_t LB_KEY[4] = {0xa6, 0x01, 0x85, 0x02};
 static uint32_t lb_be32(const uint8_t *p) { return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]; }
 static uint16_t lb_be16(const uint8_t *p) { return (uint16_t)(p[0] << 8 | p[1]); }
@@ -1487,20 +1493,53 @@ static int lb_anon_fd(void) {
     return fd;
 #endif
 }
+static uint8_t *rom_whole(const char *path, size_t *n) {   // a file of the game's mount, read through the calls the game makes; the caller holds g_labels_busy
+    uint64_t h = 0; int64_t zn = 0; size_t got = 0; uint8_t *z = NULL; *n = 0;
+    if (h_fs_OpenFile(&h, path, MODE_READ) != RES_OK) return NULL;
+    if (h_fs_GetFileSize(&zn, h) == RES_OK && zn > 0 && (z = malloc((size_t)zn)) && (h_fs_ReadFile(&got, h, 0, z, (size_t)zn) != RES_OK || got != (size_t)zn)) { free(z); z = NULL; }
+    h_fs_CloseFile(h); if (z) *n = got;
+    return z;
+}
+// The zstd dictionary a frame names: Pack/ZsDic.pack.zs beside the file (a plain zstd SARC of dictionaries: magic, then the ID). NULL: there is none; else its bytes, the caller frees *own
+static const uint8_t *zs_dictionary(const char *path, unsigned id, size_t *n, uint8_t **own) {
+    char dp[512]; const char *sl = strrchr(path, '/'); size_t zn, dir = sl ? (size_t)(sl + 1 - path) : 0; *own = NULL; *n = 0;
+    if (!sl || dir + 16 > sizeof dp) return NULL;
+    memcpy(dp, path, dir); strcpy(dp + dir, "ZsDic.pack.zs");
+    uint8_t *z = rom_whole(dp, &zn), *a = NULL; if (!z) return NULL;
+    unsigned long long an = ZSTD_getFrameContentSize(z, zn);
+    size_t dn = an >= 0x20 && an < (64ull << 20) && (a = malloc((size_t)an)) ? ZSTD_decompress(a, (size_t)an, z, zn) : 0; free(z); *own = a;
+    if (!a || ZSTD_isError(dn) || dn != an || memcmp(a, "SARC", 4)) return NULL;
+    uint32_t hs = a[4] | a[5] << 8, data, nf; memcpy(&data, a + 12, 4);
+    if (hs + 12u > dn || memcmp(a + hs, "SFAT", 4)) return NULL;
+    nf = a[hs + 6] | a[hs + 7] << 8; if (hs + 12ull + 16ull * nf > dn) return NULL;
+    for (uint32_t i = 0; i < nf; i++) {
+        uint32_t e[4], w[2]; memcpy(e, a + hs + 12 + 16 * i, 16);
+        if (e[3] < e[2] || e[3] - e[2] < 8 || (uint64_t)data + e[3] > dn) continue;
+        memcpy(w, a + data + e[2], 8); if (w[0] == 0xec30a437u && w[1] == id) { *n = e[3] - e[2]; return a + data + e[2]; }
+    }
+    return NULL;
+}
+// Ocarina of Time's grass density (oot_turf.c, DM_OOT_TURF_DENSITY): its foliage archive is patched and served the same way
+int oot_turf_wants(const char *path) __attribute__((weak)), oot_turf_patch(const char *path, uint8_t *a, size_t an) __attribute__((weak));
 static int labels_open(const char *path, int mode) {
-    if (g_labels_busy || !labels_on() || (mode & (MODE_WRITE | MODE_APPEND))) return -1;
-    size_t pl = strlen(path); if (pl < 9 || strcmp(path + pl - 9, ".bfarc.zs") || !strstr(path, "/Font/")) return -1;   // content:/Font/Font.Nin_Ounce_NVN2.bfarc.zs
-    g_labels_busy = 1; int fd = -1; uint8_t *z = NULL, *a = NULL, *o = NULL; uint64_t h = 0; int64_t zn = 0;
-    if (h_fs_OpenFile(&h, path, MODE_READ) != RES_OK) goto out;
-    if (h_fs_GetFileSize(&zn, h) != RES_OK || zn <= 0 || !(z = malloc((size_t)zn))) { h_fs_CloseFile(h); goto out; }
-    size_t got = 0; Result r = h_fs_ReadFile(&got, h, 0, z, (size_t)zn); h_fs_CloseFile(h);
-    if (r != RES_OK || got != (size_t)zn) goto out;
-    unsigned long long an = ZSTD_getFrameContentSize(z, (size_t)zn);
-    if (an == 0 || an >= (1ull << 31) || !(a = malloc((size_t)an))) { LOG("[RED] Xbox button labels: %s has no usable size in its zstd frame: served as it is", path); goto out; }
-    size_t dn = ZSTD_decompress(a, (size_t)an, z, (size_t)zn);
-    if (ZSTD_isError(dn) || dn != an) { LOG("[RED] Xbox button labels: %s does not decompress (%s): served as it is", path, ZSTD_isError(dn) ? ZSTD_getErrorName(dn) : "short"); goto out; }
-    int nf = lb_patch_archive(a, dn, labels_on());
-    if (!nf) { LOGQ(fs, "Xbox button labels: no button font in %s", path); goto out; }
+    if (g_labels_busy || (mode & (MODE_WRITE | MODE_APPEND))) return -1;
+    int turf = &oot_turf_wants && &oot_turf_patch && oot_turf_wants(path);
+    if (!turf) {
+        if (!labels_on()) return -1;
+        size_t pl = strlen(path); if (pl < 9 || strcmp(path + pl - 9, ".bfarc.zs") || !strstr(path, "/Font/")) return -1;   // content:/Font/Font.Nin_Ounce_NVN2.bfarc.zs
+    }
+    const char *what = turf ? "grass density" : "Xbox button labels";
+    g_labels_busy = 1; int fd = -1; size_t zn = 0; uint8_t *z = rom_whole(path, &zn), *a = NULL, *o = NULL, *own = NULL;
+    if (!z) goto out;
+    unsigned long long an = ZSTD_getFrameContentSize(z, zn);
+    if (an == 0 || an >= (1ull << 31) || !(a = malloc((size_t)an))) { LOG("[RED] %s: %s has no usable size in its zstd frame: served as it is", what, path); goto out; }
+    unsigned did = ZSTD_getDictID_fromFrame(z, zn); size_t dcn = 0, dn; const uint8_t *dc = did ? zs_dictionary(path, did, &dcn, &own) : NULL;
+    if (did && !dc) { LOG("[RED] %s: %s needs zstd dictionary %u, which the game's ZsDic pack does not give: served as it is", what, path, did); goto out; }
+    ZSTD_DCtx *dx = ZSTD_createDCtx(); if (!dx) goto out;
+    dn = ZSTD_decompress_usingDict(dx, a, (size_t)an, z, zn, dc, dcn); ZSTD_freeDCtx(dx);
+    if (ZSTD_isError(dn) || dn != an) { LOG("[RED] %s: %s does not decompress (%s): served as it is", what, path, ZSTD_isError(dn) ? ZSTD_getErrorName(dn) : "short"); goto out; }
+    int nf = turf ? oot_turf_patch(path, a, dn) : lb_patch_archive(a, dn, labels_on());
+    if (!nf) { if (!turf) LOGQ(fs, "Xbox button labels: no button font in %s", path); goto out; }
     size_t nb = (dn + 131071) / 131072, on = 4 + 1 + 8 + nb * 3 + dn, w = 0; if (!(o = malloc(on))) goto out;   // a zstd frame of raw blocks
     o[0] = 0x28; o[1] = 0xb5; o[2] = 0x2f; o[3] = 0xfd; o[4] = 0xe0; w = 5;   // magic; single segment, an 8-byte content size
     for (int i = 0; i < 8; i++) o[w++] = (uint8_t)((unsigned long long)dn >> (8 * i));
@@ -1511,9 +1550,9 @@ static int labels_open(const char *path, int mode) {
     fd = lb_anon_fd();
     if (fd < 0 || fd >= (int)sizeof g_fmode) { if (fd >= 0) close(fd); fd = -1; goto out; }
     for (size_t put = 0; put < w;) { ssize_t k = write(fd, o + put, w - put); if (k <= 0) { close(fd); fd = -1; goto out; } put += (size_t)k; }
-    LOGQ(fs, "Xbox button labels: %s served with %s swapped in %d font(s)", path, labels_on() == 2 ? "X/Y" : "A/B and X/Y", nf);
+    if (!turf) LOGQ(fs, "Xbox button labels: %s served with %s swapped in %d font(s)", path, labels_on() == 2 ? "X/Y" : "A/B and X/Y", nf);
 out:
-    free(z); free(a); free(o); g_labels_busy = 0;
+    free(z); free(a); free(o); free(own); g_labels_busy = 0;
     return fd;
 }
 #else
@@ -1549,10 +1588,8 @@ static struct dirent *dir_next(DIR *d) {
     do { errno = 0; e = readdir(d); } while (e && (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")));
     return e;
 }
-// Stops at the first child that fails and returns -1 with its errno (or the directory read's); rmdir only once every child is gone
-static int rm_tree(const char *p) {
-    struct stat st; if (lstat(p, &st)) return -1;
-    if (!S_ISDIR(st.st_mode)) { errno = ENOTDIR; return -1; }   // a symlink to a directory is not entered: opendir would follow it and empty its target
+// Empties a folder and keeps it. Stops at the first child that fails and returns -1 with its errno (or the directory read's)
+static int empty_dir(const char *p) {
     DIR *d = opendir(p); if (!d) return -1;
     struct dirent *e; char c[1024]; int rc = 0;
     while ((e = dir_next(d))) {
@@ -1561,23 +1598,32 @@ static int rm_tree(const char *p) {
     }
     int err = errno; closedir(d);
     if (rc || err) { errno = err; return -1; }
-    return rmdir(p);
+    return 0;
+}
+static int rm_tree(const char *p) {   // rmdir only once every child is gone
+    struct stat st; if (lstat(p, &st)) return -1;
+    if (!S_ISDIR(st.st_mode)) { errno = ENOTDIR; return -1; }   // a symlink to a directory is not entered: opendir would follow it and empty its target
+    return empty_dir(p) ? -1 : rmdir(p);
+}
+// The folder a mount stands on stays, whatever the game deletes ("save:/" and all in it): with a save's gone, nothing could be made in it and no Commit went through until the
+// game was started again, and the player lost what was played since. The SD card, cache and temporary storage were lost until the game mounted them again
+static int mount_root(const char *hp) {
+    for (int i = 0; i < g_nmnt; i++) if (g_mnt[i].name[0] && !strcmp(g_mnt[i].dir, hp)) return 1;
+    return 0;
+}
+static int rm_guest_tree(const char *hp) {
+    if (!mount_root(hp)) return rm_tree(hp);
+    if (!empty_dir(hp)) return 0;
+    int e = errno;
+    LOG("[RED] fs: the root %s of a mount could not be emptied errno=%d: what is left in it stays", hp, e);
+    errno = e; return -1;
 }
 HLE_FORCE("_ZN2nn2fs26DeleteDirectoryRecursivelyEPKc", "fsp-srv → recursive delete (only inside writable mounts)", Result, h_fs_DeleteDirRec, const char *path) { dm_thread_service_request();
-    HP(path); RW(); return rm_tree(hp) ? err_res("rmtree", hp) : RES_OK;
+    HP(path); RW(); return rm_guest_tree(hp) ? err_res("rmtree", hp) : RES_OK;
 }
 // empty a directory and keep the directory itself (13 Sentinels)
 HLE_FORCE("_ZN2nn2fs25CleanDirectoryRecursivelyEPKc", "fsp-srv → recursively deletes the directory's contents and keeps the directory (only inside writable mounts)", Result, h_fs_CleanDirRec, const char *path) { dm_thread_service_request();
-    HP(path); RW();
-    DIR *d = opendir(hp); if (!d) return err_res("cleandir", hp);
-    struct dirent *e; char c[1024]; int rc = 0;
-    while ((e = dir_next(d))) {
-        snprintf(c, sizeof c, "%s/%s", hp, e->d_name);
-        if ((rc = rm_entry(c))) break;
-    }
-    int err = errno; closedir(d);
-    if (rc || err) { errno = err; return err_res("cleandir", hp); }
-    return RES_OK;
+    HP(path); RW(); return empty_dir(hp) ? err_res("cleandir", hp) : RES_OK;
 }
 // file data cache (a global read cache in the fs process): the host reads through the page cache and leaves the buffer unused
 HLE_FORCE("_ZN2nn2fs25EnableGlobalFileDataCacheEPvm", "fsp-srv global read cache; unused by the host", void, h_fs_EnableGlobalCache, void *buf, size_t sz) { (void)buf; (void)sz; }
@@ -1589,12 +1635,21 @@ HLE_FORCE("_ZN2nn2fs30DisableIndividualFileDataCacheEPKc", "fsp-srv read cache f
 HLE_FORCE("_ZN2nn2fs26DisableGlobalFileDataCacheEv", "fsp-srv global read cache; unused by the host (DRAGON QUEST XI S's nninitStartup turns it off again after its start-up thread)", void, h_fs_DisableGlobalCache, void) {}
 // SDK 11 (Metroid Dread): delete an empty directory
 HLE_FORCE("_ZN2nn2fs15DeleteDirectoryEPKc", "fsp-srv → rmdir(2) (the directory must be empty)", Result, h_fs_DeleteDir, const char *path) { dm_thread_service_request();
-    HP(path); RW(); return rmdir(hp) ? err_res("rmdir", hp) : RES_OK;
+    HP(path); RW();
+    if (mount_root(hp)) {   // stays (above): an empty one is as good as deleted
+        DIR *d = opendir(hp); if (!d) return err_res("rmdir", hp);
+        int n = 0; while (n < 3 && readdir(d)) n++;   // "." and ".."
+        closedir(d);
+        if (n < 3) return RES_OK;
+        errno = ENOTEMPTY; return err_res("rmdir", hp);
+    }
+    return rmdir(hp) ? err_res("rmdir", hp) : RES_OK;
 }
 static Result rename_entry(const char *from, const char *to) {
     HP(from); RW(); char hp2[1024];
     if (!host_path_ex(to, hp2, sizeof hp2, NULL, 1)) return err_res("rename path", to);
     if (!access(hp2, F_OK)) return RES_PATH_EXISTS;
+    if (mount_root(hp)) { errno = EBUSY; return err_res("rename a mount's root", hp); }
     if (rename(hp, hp2)) return err_res("rename", hp);
     if (dm_fs_test_fail("guestname") || set_guest_name(hp2, to)) { int e = errno ? errno : EIO;
         if (dm_fs_test_fail("renameback") || rename(hp2, hp)) {   // the rollback fails too: the file stays at the new path with wrong guest-name metadata; do not exit -- inside a transactional save, this transaction's commit is refused (committed version unchanged; recloning restores it)
@@ -1864,3 +1919,28 @@ void dm_detail_start(void) {
     }
     free(p);
 }
+// The Witcher 3 Remastered: the player's output size, 3D scene and shadows (w3_profile.h; DM_W3_OUTPUT, DM_W3_SCENE, DM_W3_SHADOWS, DM_W3_SHARPEN, DM_W3_TEXTURES), in copies of the game's own four
+// profiles kept in "<DM_TEMP>_w3" and read before the RomFS; an overlay folder already named wins. None of them set: nothing at all. Called once at start (main.c)
+#include "w3_profile.h"
+void dm_w3_start(void) {
+    const char *o = getenv("DM_W3_OUTPUT"), *sc = getenv("DM_W3_SCENE"), *sh = getenv("DM_W3_SHADOWS"), *cs = getenv("DM_W3_SHARPEN"), *tx = getenv("DM_W3_TEXTURES"), *gt = getenv("DM_TEMP"); w3_choice c;
+    if (strcasecmp(DM_GAME_ID, "040012F028BC2000") || !((o && *o) || (sc && *sc) || (sh && *sh) || (cs && *cs) || (tx && *tx))) return;
+    if (!w3_choice_parse(&c, o, sc, sh, cs, tx)) { LOG("[RED] [w3] DM_W3_OUTPUT=%s DM_W3_SCENE=%s DM_W3_SHADOWS=%s DM_W3_SHARPEN=%s DM_W3_TEXTURES=%s: not a choice this knows: the game's own picture settings", o ? o : "", sc ? sc : "", sh ? sh : "", cs ? cs : "", tx ? tx : ""); return; }
+    if (!gt || !*gt || strchr(gt, ':')) { LOG("[RED] [w3] no usable DM_TEMP: the game's own picture settings"); return; }
+    char b[1024], out[1100]; snprintf(out, sizeof out, "%s", gt); size_t l = strlen(out); while (l > 1 && out[l - 1] == '/') out[--l] = 0; snprintf(out + l, sizeof out - l, "_w3");
+    detail_rom r = { envdir("DM_ROMFS", "romfs", b, sizeof b), NULL }; struct stat st; int ok = 1;
+    if ((nup_is_spec(r.dir) || (!stat(r.dir, &st) && S_ISREG(st.st_mode))) && !(r.img = img_open(r.dir))) { LOG("[RED] [w3] the game files %s cannot be read: the game's own picture settings", r.dir); return; }
+    for (int i = 0; ok && i < 4; i++) {
+        char p[160], why[400] = "", what[160] = ""; size_t n = 0; snprintf(p, sizeof p, "bin/config/platform/switch2/profiles/%s.ini", w3_profiles[i]);
+        uint8_t *f = detail_rom_read(&r, p, &n, why, sizeof why); char *t = f ? w3_edit((char *)f, n, &c, what, sizeof what, why, sizeof why) : NULL;
+        if (t && detail_write(out, p, (uint8_t *)t, strlen(t))) { snprintf(why, sizeof why, "cannot write it under %s (errno %d)", out, errno); free(t); t = NULL; }
+        if (!t) { LOG("[RED] [w3] %s: %s: the game's own picture settings", p, why); ok = 0; } else LOG("[w3] %s: %s", w3_profiles[i], what);
+        free(t); free(f);
+    }
+    if (r.img) romfs_image_close(r.img);
+    if (!ok) return;
+    const char *was = getenv("DM_ROMFS_OVERLAY"); char ov[4096];
+    if (snprintf(ov, sizeof ov, "%s%s%s", was && *was ? was : "", was && *was ? ":" : "", out) >= (int)sizeof ov) { LOG("[RED] [w3] DM_ROMFS_OVERLAY is too long: the game's own picture settings"); return; }
+    setenv("DM_ROMFS_OVERLAY", ov, 1);
+}
+

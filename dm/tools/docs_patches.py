@@ -17,7 +17,7 @@ SDK = REPO / 'dm/tools/sdk_patches.py'
 HOST = ['dm/host', 'dm/gfx', 'dm/ios']   # tracked files only: dm/host/gen and other build output are git-ignored
 HOST_EXT = ('.c', '.m', '.mm', '.h', '.inc', '.swift')
 # What a build-keyed host table does (the table's name in the source; a row of another table is listed under its own name)
-TABLES = {'k_locks': 'engine frame limit set to fps_target', 'k_ue': "Unreal's allocator on a host malloc zone", 'k_nier_dr': 'frame interval and dynamic-resolution floor'}
+TABLES = {'k_locks': 'engine frame limit set to fps_target', 'k_ue': "Unreal's allocator on a host malloc zone", 'k_nier_dr': 'frame interval and dynamic-resolution floor', 'k_mewg_ram': 'build check'}
 # Profile keys that are not behaviour switches: per-game data or controls, not something the host does differently
 NOT_SWITCHES = {'pad_layout', 'depth_mode', 'mem_used', 'sys_resource', 'fastboot_env', 'devtools', 'romfs_substitute'}   # fastboot_env: a test-run preset (DM_FASTBOOT), not a change to how the game runs
 
@@ -68,6 +68,12 @@ def payoff(gap):   # the Gaps order: open gaps, then blocked, kept and unreviewe
 
 # The host's build-keyed rows: (table, the start of the row's label ('' = any), main build ('' = any), entry); the first that fits classifies a row
 HOST_BINDING = [
+    ('k_mewg_ram', '', '2b5b50dd34e74ff21c7488a7507523bd', {'what': 'Mewgenics RAM saver callback in main 2b5b50dd', 'now': 'build', 'goal': 'game', 'purpose': 'memory',
+     'why': "the callback reads the Flash loader's and the parser's registers and the fields they point to at its gates, and checks five words beside the parse gates",
+     'blocked': 'one build on hand'}),
+    ('', '', '2b5b50dd34e74ff21c7488a7507523bd', {'what': 'Mewgenics game clock callback in main 2b5b50dd (real-time frame length at every frame limit)', 'now': 'build', 'goal': 'game', 'purpose': 'frame rate',
+     'why': "the callback writes the rate of the game's vsync clock and reads its timer at fixed offsets of this build, and checks the clock's GOT slot and the gate's x9",
+     'blocked': 'one build on hand; the frame-time function could be found by fingerprint (fmov d1,#0.75, scvtf d1,x14,#2 and the unsigned csinc after fcvtas)'}),
     ('', '', 'd4a7205845845bca707f9b2f60a7096b', {'what': 'The Hundred Line -Last Defense Academy- frame-rate and frame-period pair the FPS locker selects in main 1.2.1', 'now': 'build', 'goal': 'game', 'purpose': 'frame rate',
      'why': 'the rate and its microsecond period are two fields of this build, checked together before either is written; an unexpected pair stops the locker',
      'blocked': 'one build on hand'}),
@@ -235,6 +241,10 @@ SWITCH_BINDING = [
     ('jit_route', '', {'what': 'a route for the nn::jit capture', 'now': 'game', 'goal': 'game', 'purpose': 'runtime', 'why': "the game's own menus, for the image an iPhone serves"}),
     ('jit_out_code', '', {'what': 'where a nn::jit output lists the code it made', 'now': 'game', 'goal': 'game', 'purpose': 'runtime', 'why': "the layout of the game's own output buffer, for the image an iPhone serves"}),
     ('op_mode', '', {'what': 'the operation mode at start', 'now': 'game', 'goal': 'game', 'purpose': 'runtime', 'why': "the game's controls (handheld: the touch screen instead of a gyro pointer)"}),
+    ('guest_vk', '', {'what': "the guest Vulkan layer's fixes for a game that renders with Vulkan itself, on where the profile names them", 'now': 'game', 'goal': 'host', 'purpose': 'rendering',
+     'why': "each makes the game's Vulkan valid on the phone's driver or saves driver work, but was run on one game only",
+     'kept': 'per game until the other games that render with Vulkan themselves (Super Mario 3D All-Stars, Super Mario Galaxy 1 and 2, Hades) are run with them on the phone'}),
+    ('touch_panel', '', {'what': "the touch screen's coordinate size", 'now': 'game', 'goal': 'game', 'purpose': 'runtime', 'why': "the panel size the game's own touch code divides by (a Switch 2 game's 1920x1080)"}),
 ]
 
 
@@ -417,7 +427,7 @@ def page():
         for module, rules in mfs.items():
             for i, r in enumerate(rules):
                 if 'calls' in r:   # anchored: its sites on the reviewed builds
-                    got = [frame_step_sites(r['stub'], found=f) for f in r['reviewed']]; n_fs += len(got[0][0]) * (i == 0); caps_a = got[0][3]
+                    got = [frame_step_sites(r['stub'], others=r.get('others', ()), found=f) for f in r['reviewed']]; n_fs += len(got[0][0]) * (i == 0); caps_a = got[0][3]
                     lines.append(f'- **anchored frame step** (`{module}` of builds without FRAME_STEP): {r["name"]}: the one function that calls `{r["calls"]}`, its sites checked in each build\'s code; '
                                  + 'on the reviewed builds ' + '; '.join(', '.join(f'`+{off:#x}`' for off, _ in g[0]) for g in got) + ' in it'
                                  + (f'; launcher capabilities: {", ".join(caps_a)}' if caps_a else ''))
@@ -431,7 +441,7 @@ def page():
         for module, rules in mst.items():
             for i, r in enumerate(rules):
                 if 'calls' in r:
-                    got = [frame_step_sites(r['stub'], found=f) for f in r['reviewed']]
+                    got = [frame_step_sites(r['stub'], others=r.get('others', ()), found=f) for f in r['reviewed']]
                     n_fs += len(got[0][0]) * (i == 0)
                     lines.append(f'- **anchored stub** (`{module}` of builds without STUBS): {r["name"]}: the one function that calls `{r["calls"]}`, '
                                  + 'on the reviewed builds ' + '; '.join(', '.join(f'`+{off:#x}`' for off, _ in g[0]) for g in got) + ' in it')

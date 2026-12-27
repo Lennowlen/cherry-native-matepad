@@ -22,6 +22,19 @@
 #ifndef VKA_PSOSYNC_H
 #define VKA_PSOSYNC_H
 #include <stdint.h>
+#include "../nvn/dmsh_abi_vk.h"
+
+// A single invocation can initialise counters for CPU readback (Unravel Two, #3098) or write the group counts
+// of a later indirect dispatch through a storage texel buffer (Princess Peach: Showtime!). Skipping it leaves stale data.
+static inline int vkps_single_buffer_writer(const dmsh_vk_entry *e, const dmsh_vk_bind *b, int x, int y, int z, uint64_t indirect) {
+    if (indirect || x != 1 || y != 1 || z != 1 || e->local[0] != 1 || e->local[1] != 1 || e->local[2] != 1) return 0;
+    enum { VKPS_STORAGE_TEXEL_BUFFER = 5 };   // VkDescriptorType, as stored in dmsh_vk_bind.desc
+    for (unsigned i = 0; i < e->bind_count; i++) {
+        if (!(b[i].flags & DMSH_VK_BF_RW)) continue;
+        if (b[i].kind == DMSH_VK_KIND_SBUF || b[i].kind == DMSH_VK_KIND_SBUF_UBO || b[i].desc == VKPS_STORAGE_TEXEL_BUFFER) return 1;
+    }
+    return 0;
+}
 
 enum { VKPS_SMALL = 1, VKPS_WRITES = 2,   // the reason vkps_why returns
        VKPS_SMALL_PX = 64,                // a small target's side at most

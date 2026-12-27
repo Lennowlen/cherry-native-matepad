@@ -11,4 +11,16 @@
     <string name="er_fps60_off">Гра зберігає власне обмеження 30 або 40 к/с.</string>
     <string name="ctrl_dock">Перейти в режим Dock</string>
     <string name="ctrl_dock_hint">Гра знову запитала контролери: деякі ігри в портативному режимі приймають лише одного гравця. Перейдіть у режим Dock і натисніть OK.</string>
+    <string name="w3_output_own">Власний гри (720p портативний, 1080p док)</string>
+    <string name="w3_scene_half">Динамічна, до %1$s</string>
+    <string name="w3_shadows">Тіні від сонця</string>
+    <string name="w3_sharpen">Додаткова різкість гри</string>
+    <string name="w3_scene_sharp">Чіткіша (під 30 к/с, більше навантаження на GPU)</string>
+    <string name="w3_scene_fixed">Фіксована: %1$s</string>
+    <string name="w3_textures">Текстури в русі</string>
+    <string name="w3_steady">Рослини та рух (FSR 3.1)</string>
+    <string name="w3_steady_more">Стабільніше</string>
+    <string name="w3_steady_own">Типово для FSR</string>
+    <string name="w3_shadows_own">Власні гри</string>
+    <string name="w3_shadows_light">Легші (половина деталей)</string>
 </resources>

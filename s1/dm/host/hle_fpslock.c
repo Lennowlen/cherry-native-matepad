@@ -356,7 +356,7 @@ void dm_fps_target_set(int t, const char *src) {
     if (dm_fps_state) {
         if (t == 0 || t == 30 || t == 60) dm_fps_step_fold();
         else LOG("[RED] frame rate cap %d: this game's frame step holds 30 or 60 only; its cap stays until the next start", t);
-    }
+    } else if (dm_fps_limit_state) dm_fps_step_fold();
 }
 // The object a row's field is in, or 0 while the game has not made it yet
 static uint64_t row_obj(const lock_t *L) {
@@ -615,6 +615,8 @@ void dm_fps_step_fold(void) {
         int limit = atomic_load(&g_fps_limit);
         if (limit < 0) limit = fps_limit_start();
         __atomic_store_n(dm_fps_limit_state, (uint32_t)limit, __ATOMIC_RELAXED);
+        // The next word: 1 while the frame rate cap is 60, for stubs that choose between a game's 30 and 60 Hz instructions (Pokemon Sword and Shield, patches.py)
+        __atomic_store_n(dm_fps_limit_state + 1, (uint32_t)(dm_fps_target() == 60), __ATOMIC_RELAXED);
     }
     if (!dm_fps_state) return;
     // PEANUTS: Pass the selected cap to the elapsed-time hook.

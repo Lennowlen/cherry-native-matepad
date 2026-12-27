@@ -8,6 +8,7 @@
 #if defined(__ANDROID__)
 #include "vka.h"
 #include "vka_draw_range.h"   // PEANUTS: bounded draw ranges
+#include "vka_color_alias.h"
 #include "vka_ub_defer.h"     // PEANUTS: coalesced inline uniform buffer updates
 static void fbl_pass_begin(void);   // PEANUTS: feedback loops (below, beside DY)
 #include "vka_skipwarn.h"
@@ -256,6 +257,8 @@ static struct {
     uint32_t cnl[8], dnl; VkExtent2D cext[8], dext;      // each attachment's layers and level size (clears in the pass must cover what they would outside it)
     int swrite;                                          // a draw of the pass wrote memory (storage buffers or images, raw global stores, a geometry shader's claim)
     int bar_pending;                                     // a game barrier came inside the pass and was taken there (vka_rp_game_barrier): the draws after it are checked (bar_hazard)
+    uint8_t omitted;                                    // colour slots left empty: another slot has their view (vka_color_alias.h)
+    int depth_color;                                     // slot zero is private to the depth-only driver workaround (Banana #1155)
     int rt_cont, dread, dloop;                           // SET_RT continued the pass; a draw of the pass sampled its depth attachment; a draw of the pass entered a depth feedback loop (V.fb_loop)   // PEANUTS: dloop
     int dwrote;                                          // PEANUTS: the pass wrote its depth / stencil attachment (a draw, a clear in it, a CLEAR load op): a draw sampling it ends the pass first (vka_dfeed_split)
     int oqsys;                                           // PEANUTS: a draw of the pass announced the feedback loop for an occlusion query (DM_VK_OQ_SYSMEM, vka_oqsys.h)
@@ -692,6 +695,29 @@ static int rp_keeps_color_store(uint8_t rmask, uint8_t img_mask) {
     return vka_rp_keeps_color_store(R.c_load, R.c_dc, rmask, img_mask);
 }
 // PEANUTS(upstream-candidate) end
+// On Qualcomm 512.676 a D16 pass writing only FragDepth can lose its interpolants.
+// Both a live colour output and a writable attachment are needed. Reuse an R8 image
+// by size class so changing dynamic resolution does not allocate a new image each frame.
+// The replay thread records these passes in order. The image is never sampled.
+static vka_img *depth_color_image(uint32_t w, uint32_t h) {
+    static tex_t targets[16];
+    unsigned i = 0;
+    while ((1u << i) < w || (1u << i) < h) {
+        if (++i == 16) return NULL;
+    }
+    tex_t *t = &targets[i];
+    if (!t->serial) {
+        t->d.target = NVN_TEXTURE_TARGET_2D; t->d.format = 0x01;   // R8_UNORM
+        t->d.width = t->d.height = 1u << i; t->d.depth = t->d.levels = 1;
+        nvn_tex_layout(&t->d, &t->L);
+        t->serial = nvn_new_serial();
+    }
+    vka_img *im = vka_tex_get(t, g_cb);
+    if (!im || !(im->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) return NULL;
+    vka_tex_own(im, g_cb);
+    return im;
+}
+
 // Opens the pass over the bound targets: 0 = it cannot (no target can be an attachment), logged
 static int rp_begin(const p_set_rt *rt, int has_rt, const p_scissor *sc, int has_sc, const vka_dstate *d, vka_shader *const sh[VKA_NSTAGE], int same_targets) {   // PEANUTS(upstream-candidate): share the draw's target comparison
     uint8_t rmask = 0; int rw_img = walk_has_rw_img();   // PEANUTS(upstream-candidate)
@@ -717,6 +743,29 @@ static int rp_begin(const p_set_rt *rt, int has_rt, const p_scissor *sc, int has
     if (has_rt) R.rt = *rt; R.has_rt = has_rt;
     R.rsc = rs; R.rsf = rs ? vka_rs_q / 4.0f : 1.0f;   // PEANUTS: (DM_RES_SCALE)
     int n = has_rt ? (rt->n < 8 ? rt->n : 8) : 0;
+    // Even with guest colour targets bound, zero write masks trigger the same
+    // driver path. Finish their clears and keep only their bounds for this draw.
+    int depth_color = has_rt && rt->depth && sh[1] && sh[1]->depth_color && d->ds.dt && d->ds.dw && !d->rast_discard;
+    if (depth_color && n) {
+        vka_img *z = vka_tex_get(rt->depth, g_cb);
+        if (z && z->f.vk == VK_FORMAT_D16_UNORM && z->samples == 1) {
+            uint32_t lv, l0, nl;
+            rt_range(z, &rt->dview, rt->has_dview, &lv, &l0, &nl);
+            if (nl == 1) {
+                if (PC.n) pc_flush();
+                for (int i = 0; i < n; i++) if (rt->color[i]) {
+                    vka_img *im = vka_tex_get(rt->color[i], g_cb);
+                    if (!im) continue;
+                    rt_range(im, &rt->cview[i], rt->has_cview[i], &lv, &l0, &nl);
+                    if (!nl) continue;
+                    uint32_t cw = im->w >> lv, ch = im->h >> lv;
+                    if (cw < w) w = cw ? cw : 1;
+                    if (ch < h) h = ch ? ch : 1;
+                }
+                n = 0;
+            }
+        }
+    }
     for (int i = 0; i < n; i++) {
         ca[i] = (VkRenderingAttachmentInfo){VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageLayout = VK_IMAGE_LAYOUT_GENERAL, .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, .storeOp = VK_ATTACHMENT_STORE_OP_STORE};
         R.cf[i] = VK_FORMAT_UNDEFINED;
@@ -758,6 +807,22 @@ static int rp_begin(const p_set_rt *rt, int has_rt, const p_scissor *sc, int has
         if (lw < w) w = lw; if (lh < h) h = lh; if (nl < layers) layers = nl;
         if (atomic_load_explicit(&vka_rb_track, memory_order_relaxed) && !im->is_video) vka_rb_color = (uint8_t)(1 + (f.srgb != 0));   // PEANUTS: texture readback: the write noted on the next line is a colour target's, through a view of this format (once a companion has asked: vka_readback.inc)
         vka_img_color_written_nobc(im, lv);   // PEANUTS: BC alias sync queued at vka_rp_end with the pass's dirty write rect
+    }
+    // The same view bound at several colour slots (Breath of the Wild's shrine passes write slots 1 and 3 and bind their views again at 2 and 4): a tiled GPU may store the
+    // unwritten copy last, tile by tile, over the picture. The one slot the shader writes keeps the view, the others stay empty; pending clears follow it in their order.
+    // After Filip Michalski's fix in Peanuts Native (#3646) and Banana Native (#1142). DM_VK_COLOR_ALIAS=0 (live): as before
+    if (VKA_ENV("DM_VK_COLOR_ALIAS", 1)) for (int i = 0, grouped = 0; i + 1 < n; i++) if (ca[i].imageView && !(grouped >> i & 1)) {
+        uint8_t views = (uint8_t)(1u << i);
+        for (int j = i + 1; j < n; j++) if (ca[j].imageView == ca[i].imageView) views |= (uint8_t)(1u << j);
+        if (views == (1u << i)) continue;
+        grouped |= views;
+        int owner = vka_rp_color_owner(views, draw_rast_colors(sh, d));
+        if (owner < 0) continue;
+        static _Atomic int told; if (!atomic_exchange(&told, 1)) VLOG("one view at several colour slots (mask %#x): kept at slot %d, the one written (DM_VK_COLOR_ALIAS=0: at all of them)", views, owner);
+        for (int j = i; j < n; j++) if (j != owner && (views >> j & 1)) {
+            for (int k = 0; k < PC.n; k++) if (PC.c[k].ci == j) PC.c[k].ci = owner;
+            ca[j].imageView = VK_NULL_HANDLE; R.cf[j] = VK_FORMAT_UNDEFINED; R.omitted |= (uint8_t)(1u << j);
+        }
     }
     R.ncolor = (uint32_t)n;
     VkRenderingAttachmentInfo *dp = NULL, *sp = NULL;
@@ -834,6 +899,17 @@ static int rp_begin(const p_set_rt *rt, int has_rt, const p_scissor *sc, int has
     { int lrz = VKA_ENV("DM_VK_LRZ_TOUCH", 0); if ((dp || sp) && lrz) vka_lrz_touch(g_cb, s_im[8], dp && da.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD, lrz); }   // PEANUTS: Adreno LRZ (vka_tex.c)
     #undef INAREA
     #undef WHOLE
+    if (depth_color && !n && R.df == VK_FORMAT_D16_UNORM && layers == 1 && samples == 1) {
+        R.depth_color = 1;   // restore guest targets on the next colour draw even if allocation fails
+        vka_img *im = depth_color_image(w, h);
+        VkImageView view = im ? vka_view(im, im->f.view, VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1, NULL) : VK_NULL_HANDLE;
+        if (view) {
+            ca[0] = (VkRenderingAttachmentInfo){VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = view,
+                .imageLayout = VK_IMAGE_LAYOUT_GENERAL, .loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE, .storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE};
+            R.ncolor = n = 1; R.cf[0] = im->f.view;
+            s_im[0] = im; s_nl[0] = 1;
+        } else VRED_ONCE("no colour attachment for the D16 depth-only driver workaround");
+    }
     vka_tex_feedback(fb_im, fb_lv, nfb);
     fbl_pass_begin();   // PEANUTS: the feedback loop state set again at the pass's first draw: Turnip takes a pass out of tile memory when the state is set inside it
     VkRenderingInfo ri = {VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = R.area, .layerCount = layers, .colorAttachmentCount = (uint32_t)n, .pColorAttachments = ca,
@@ -1673,12 +1749,16 @@ static int tex_peek_any(void) {
 }
 static int g_class_nlog;
 static void class_note(const vka_shader *sh, int st, const vka_res *r, int tid, int storage) {
-    static uint64_t seen[4096];
+    static uint64_t seen[4096]; static unsigned nseen;
     if (g_class_nlog >= 64) return;   // PEANUTS(upstream-candidate)
     int want = r->dim & DMSH_VK_DIM_SINT ? 2 : r->dim & DMSH_VK_DIM_UINT ? 1 : 0;
     uint64_t h = (sh->key ^ (uint64_t)st << 56 ^ (uint64_t)r->binding << 40 ^ (uint64_t)want << 38) | 1;
     uint32_t s = (uint32_t)(h * 0x9e3779b97f4a7c15ull >> 52);
     for (uint32_t n = 0; n < 4096; n++, s = (s + 1) & 4095) { if (seen[s] == h) return; if (!seen[s]) break; }
+    // The table only serves the log line below, so the search ends for good once it is three quarters full. Without an end, a game with more (shader, binding) pairs than
+    // slots filled it after some minutes, and every texture of a new pair then walked all 4,096 slots at each draw (Tears of the Kingdom after 11
+    // minutes over several areas: 60.5 -> 58.5-59.2 fps in the same place, 9.7 % of the recording thread on one load of the search)
+    if (++nseen > 3072) { g_class_nlog = 64; VLOG("class: %u shader bindings looked at, no more are", nseen); return; }
     seen[s] = h;
     int have = vka_tex_id_class_rec(tid);
     if (have == want) return;
@@ -3415,6 +3495,12 @@ static void draw_body(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_sci
     if (R.on && R.bar_pending && bar_hazard(sh, d)) { g_bar_late++; vka_rp_end(); }   // the game barrier taken inside the pass is needed here: the pass ends (its full barrier) first
     ubs_tick();   // PEANUTS: DM_VK_UB_STATS
     if (R.on && UB.q.n && ub_hazard(d, sh, mesh, dw, di, mdi_n, mdi_st)) vka_rp_end();   // PEANUTS: bounded draw ranges
+    // Switch back to the guest attachments before any later colour draw (Banana #1155)
+    if (R.on && R.df == VK_FORMAT_D16_UNORM && R.layers == 1 && R.samples == 1) {
+        int need = sh[1] && sh[1]->depth_color && d->ds.dt && d->ds.dw && !d->rast_discard;
+        if (need != R.depth_color) vka_rp_end();
+    }
+    if (R.on && R.omitted && (R.omitted & draw_rast_colors(sh, d))) vka_rp_end();   // it writes a slot the pass left empty (vka_color_alias.h)
     // PEANUTS(upstream-candidate) begin: reuse the attachment comparison and depth scan if the pass stays open
     int same_targets = R.on && rt_same(rt, has_rt, &R.rt, R.has_rt);
     uint64_t depth_checked_pass = UINT64_MAX;
@@ -3504,6 +3590,10 @@ static void draw_body(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_sci
     int src1_used = 0;
     for (uint32_t i = 0; i < R.ncolor; i++) {
         k.cfmt[i] = R.cf[i];
+        if (R.depth_color) {   // the private attachment, not a guest target
+            if (fs && fs->depth_color) k.att[i].mask = VK_COLOR_COMPONENT_R_BIT;
+            continue;
+        }
         if (!R.cf[i]) continue;
         uint32_t m = d->chmask.mask >> (4 * i) & 0xf;
         int written = fs && (fs->e->fout_mask >> i & 1);
@@ -3913,7 +4003,7 @@ int vka_is_ndve_key(uint64_t k) {
 // translator types such an image float (its format is not in the shader facts), and a float view of the same size in its place (vka_tex.c class_twin) converts the bits as
 // floats. So the dispatch uses a pipeline whose module has those images retyped to the texture's class (vka_shader_img_module), and their records ask for views of that class.
 // From the walk (walk_all, just before); the base pipeline p when nothing is retyped or the module cannot be made. DM_VK_IMG_RETYPE=0: never (the class twin views, as before)
-static VkPipeline img_retype(vka_shader *cs, const vka_layout *lay, VkPipeline p) {
+static VkPipeline img_retype(vka_shader *cs, const vka_layout *lay, VkPipeline p, int may_skip) {
     int ret = VKA_ENV("DM_VK_IMG_RETYPE", 1);
     vka_res *r = g_wk.r[5]; uint64_t um = 0, sm = 0, fm = 0, rc = 0, rs = 0, rx = 0;
     for (int i = 0; i < g_wk.n[5]; i++) {
@@ -3945,16 +4035,16 @@ static VkPipeline img_retype(vka_shader *cs, const vka_layout *lay, VkPipeline p
         }
     rc = rect_bits(rc, rs, rx | um | sm);
     if (!(um | sm | flm | rc)) return p;
-    VkPipeline q = vka_cs_pipeline_img(cs, lay, um | rc, sm | rc, flm, h4, h2);
+    VkPipeline q = vka_cs_pipeline_img(cs, lay, may_skip, um | rc, sm | rc, flm, h4, h2);
     if (!q && rc && !vka_pso_last_pending()) {   // (refused with the rectangle textures: without them)
         if (!(um | sm | flm)) return p;
-        q = vka_cs_pipeline_img(cs, lay, um, sm, flm, h4, h2);
+        q = vka_cs_pipeline_img(cs, lay, may_skip, um, sm, flm, h4, h2);
     }
     if (!q && vka_pso_last_pending()) return VK_NULL_HANDLE;   // PEANUTS: being made in the background (DM_VK_CS_ASYNC_RETYPE): no pipeline, the dispatch skipped
     if (!q && flm) {   // a module the float images cannot be made in (an atomic, a narrower write...): the integer images, the integer retype kept
         flm = h4 = h2 = 0;
         if (!(um | sm)) return p;
-        q = vka_cs_pipeline_img(cs, lay, um, sm, 0, 0, 0);
+        q = vka_cs_pipeline_img(cs, lay, may_skip, um, sm, 0, 0, 0);
         if (!q) return vka_pso_last_pending() ? VK_NULL_HANDLE : p;
     }
     if (!q) return p;
@@ -4297,7 +4387,8 @@ void vka_dispatch(vka_dstate *d, const p_dispatch *dp) {
         return;
     }
     vka_layout lay; if (!vka_layout_of(sh, 1, &lay)) SKIP("dispatch skipped: no pipeline layout");
-    VkPipeline p = vka_cs_pipeline_frame(sh[5], &lay);   // (VK_NULL_HANDLE while being made in the background, DM_VK_CS_ASYNC: the dispatch skipped)
+    int may_skip = !vkps_single_buffer_writer(sh[5]->e, sh[5]->b, dp->x, dp->y, dp->z, dp->ind);
+    VkPipeline p = vka_cs_pipeline_frame(sh[5], &lay, may_skip);   // (VK_NULL_HANDLE while being made in the background, DM_VK_CS_ASYNC: the dispatch skipped)
     if (vka_nan_on()) vka_tex_watch_dispatch(sh[5]->key);
     if (!p) { g_skipped++; if (vka_pso_last_pending()) g_skip_warm++; else g_skip_dev[VKS_PIPELINE]++; return; }   // PEANUTS: g_skip_warm
     d->b.dispatch[0] = (uint32_t)dp->x; d->b.dispatch[1] = (uint32_t)dp->y; d->b.dispatch[2] = (uint32_t)dp->z; d->b.nvn2 = (uint32_t)vka_nvn2();
@@ -4319,7 +4410,7 @@ void vka_dispatch(vka_dstate *d, const p_dispatch *dp) {
     }
     if (vka_rs_on()) rs_fetch_fix(sh, d);   // PEANUTS: DM_RES_SCALE: a shader that fetches by pixel sees its 2D textures at one scale
     if (g_do_nk || g_do_all) dobj_note(sh[5]->key, g_wk.r[5], g_wk.n[5]);   // DM_VK_DISP_OBJ (g_do_nk -1: not read yet)
-    p = img_retype(sh[5], &lay, p);
+    p = img_retype(sh[5], &lay, p, may_skip);
     if (!p) { g_skipped++; g_skip_warm++; return; }   // PEANUTS: its retyped variant is being made in the background
     {   // DM_VK_BIND_LOG=<hex key>[,…]: the binding records of those compute shaders' dispatches (the first 12 in all) (what each binding is bound to), to follow a pass's inputs and outputs
         const char *bl = getenv("DM_VK_BIND_LOG"); static _Atomic int nb; int hit = 0;

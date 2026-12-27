@@ -24,6 +24,19 @@ static void t_keys(void) {
     uint64_t all = 0; for (int k = 0; k < 300; k++) { uint64_t b = nxin_key_button(k, 0); CHECK(!(all & b), "bit %#llx twice", (unsigned long long)b); all |= b; }
     CHECK(all == 0xffff, "all sixteen buttons: %#llx", (unsigned long long)all);
 }
+static void t_invert(void) {
+    uint64_t b; int32_t lx, ly, rx, ry;
+    // the right stick inverted, one axis at a time and both; the left stick never
+    nxin_pad q = {0}; int32_t nx, ny, ox, oy; nxin_sticks n = {{0.1f, 0.1f}, {0, 0}, {1, 1}};
+    nxin_pad_axis(&q, AA_X, 0.5f); nxin_pad_axis(&q, AA_Y, 0.4f); nxin_pad_axis(&q, AA_Z, 0.5f); nxin_pad_axis(&q, AA_RZ, -0.6f);
+    nxin_pad_out_sticks(&q, &n, &b, &ox, &oy, &nx, &ny);
+    CHECK(nx > 0 && ny > 0, "right and up without invert: %d %d", nx, ny);
+    for (int inv = 1; inv <= 3; inv++) {
+        n.invert = inv; nxin_pad_out_sticks(&q, &n, &b, &lx, &ly, &rx, &ry);
+        CHECK(rx == (inv & NXIN_INVERT_RX ? -nx : nx) && ry == (inv & NXIN_INVERT_RY ? -ny : ny), "invert %d: %d %d from %d %d", inv, rx, ry, nx, ny);
+        CHECK(lx == ox && ly == oy, "invert %d leaves the left stick: %d %d", inv, lx, ly);
+    }
+}
 static void t_pad(void) {
     nxin_pad p = {0}; uint64_t b; int32_t lx, ly, rx, ry;
     nxin_pad_key(&p, AK_BUTTON_B, 1, 0); nxin_pad_key(&p, AK_BUTTON_R1, 1, 0);
@@ -193,7 +206,7 @@ static void t_fit(void) {
 }
 int main(void) {
     t_map(); t_fit();
-    t_keys(); t_pad(); t_touch(); t_layout(); t_motion(); t_shake();
+    t_keys(); t_invert(); t_pad(); t_touch(); t_layout(); t_motion(); t_shake();
     if (fails) { printf("t_android_input: %d failures\n", fails); return 1; }
     printf("t_android_input: ok\n");
     return 0;

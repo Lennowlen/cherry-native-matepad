@@ -352,6 +352,16 @@ class _BytesMap(_mmap.mmap):
     def __contains__(self, value): return self.find(value) >= 0
 
 
+def sequential_archive(path):
+    """Whether path is a file of a .nup kept as one large zstd frame: each reader of it decodes the whole file into a temporary one"""
+    resolved = _resolve(path)
+    if resolved is None: return False
+    view, rel = resolved
+    if not isinstance(view, _NupView) or type(view.nup) is not _nup.Nup: return False
+    length, _, _, _, codec = view.nup.record(view.find(rel))
+    return codec == _nup.ZSTD and length > _nup.SMALL
+
+
 def mapped_bytes(f):
     fd = f.fileno()
     if fd in _fd_ranges: return mmap.mmap(fd, 0, access=_mmap.ACCESS_READ)

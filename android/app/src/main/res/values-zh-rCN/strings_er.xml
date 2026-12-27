@@ -11,4 +11,16 @@
     <string name="er_fps60_off">游戏保留自身的 30 或 40 fps 限制。</string>
     <string name="ctrl_dock">切换到底座模式</string>
     <string name="ctrl_dock_hint">游戏再次要求连接手柄：部分游戏在掌机模式下只接受一名玩家。请切换到底座模式，然后按 OK。</string>
+    <string name="w3_output_own">游戏自身（掌机 720p，底座 1080p）</string>
+    <string name="w3_scene_half">动态，最低 %1$s</string>
+    <string name="w3_shadows">太阳阴影</string>
+    <string name="w3_sharpen">游戏自带的额外锐化</string>
+    <string name="w3_scene_sharp">更清晰(以 30 帧为目标,GPU 负载更高)</string>
+    <string name="w3_scene_fixed">固定：%1$s</string>
+    <string name="w3_textures">移动时的纹理</string>
+    <string name="w3_steady">植物与运动(FSR 3.1)</string>
+    <string name="w3_steady_more">更稳定</string>
+    <string name="w3_steady_own">FSR 默认</string>
+    <string name="w3_shadows_own">游戏自身</string>
+    <string name="w3_shadows_light">更轻（细节减半）</string>
 </resources>

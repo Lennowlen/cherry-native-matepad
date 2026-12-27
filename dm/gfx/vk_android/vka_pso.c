@@ -3182,6 +3182,48 @@ static int cs_cached(vka_shader *cs, const vka_layout *lay, uint64_t umask, uint
     if (!mine) { int there = g != NULL; free(g); vk.vkDestroyPipeline(V.dev, p, NULL); return there; }
     *made = 1; return 1;
 }
+// EVOLVED: 273, brought back after the 342 engine change dropped it: a refused compute pipeline is tried again (vka_csretry.h), without the optimizer, then from the
+// adapted module (vka_shader.c vka_shader_cs_adapted), and a key every try refused is kept in driver_faults (<DM_TEMP or HOME>/driver_faults-<driverID>-<version>.txt)
+// so it is not sent to this driver again. DM_VK_CS_RETRY=0: the first refusal is final. Retyped-image pipelines (umask | smask) are not tried again: the caller has the base one
+#include "vka_csretry.h"
+VkShaderModule vka_shader_cs_adapted(vka_shader *s, const char **why);
+typedef struct { vka_shader *cs; const vka_layout *lay; cs_result out; const cs_result *first; VkShaderModule adapted; const char *why; } csr_ctx;
+static int csr_try(void *c, int mode) {
+    csr_ctx *x = c;
+    if (mode == VKCR_BASE) { x->out = *x->first; return (int)x->out.result; }   // (sent already, by cs_build)
+    if (mode == VKCR_NOOPT) x->out = cs_create(g_pc, VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT, x->cs, x->lay, 0, 0, 1);
+    else {
+        if (!x->adapted) x->adapted = vka_shader_cs_adapted(x->cs, &x->why);
+        if (!x->adapted) return -13;
+        x->out = cs_compile(V.dev, vk.vkCreateComputePipelines, g_pc, 0, x->cs, x->lay, x->adapted, 1);
+    }
+    return (int)x->out.result;
+}
+static pthread_mutex_t g_csr_mu = PTHREAD_MUTEX_INITIALIZER; static vkcr_faults g_csr_faults; static int g_csr_init;
+static void csr_open(void) {   // g_csr_mu held
+    if (g_csr_init) return;
+    g_csr_init = 1;
+    const char *d = getenv("DM_TEMP"); if (!d || !*d) d = getenv("HOME");
+    vkcr_path(&g_csr_faults, d, V.driver_id, V.props.driverVersion); vkcr_load(&g_csr_faults);
+    if (g_csr_faults.n) VLOG("driver_faults %s: %d compute keys this driver refused before are not sent to it (delete the file to send them again)", g_csr_faults.path, g_csr_faults.n);
+}
+static int csr_listed(const vka_shader *cs) {
+    pthread_mutex_lock(&g_csr_mu); csr_open(); int r = vkcr_has(&g_csr_faults, cs->key); pthread_mutex_unlock(&g_csr_mu);
+    return r;
+}
+static cs_result cs_retry(vka_shader *cs, const vka_layout *lay, cs_result first) {
+    csr_ctx x = {.cs = cs, .lay = lay, .out = first, .first = &first}; int mode = VKCR_BASE, skipped = 0;
+    pthread_mutex_lock(&g_csr_mu);   // (one refused shader at a time)
+    csr_open();
+    int r = vkcr_run(&g_csr_faults, cs->key, csr_try, &x, 1, &mode, &skipped);
+    pthread_mutex_unlock(&g_csr_mu);
+    if (!r) VLOG("compute pipeline %016llx: made on retry (%s) after %d", (unsigned long long)cs->key, VKCR_MODE_NAMES[mode], first.result);
+    else if (!skipped) VRED("compute pipeline %016llx: %d as built, refused with the optimizer off and as the adapted module (%s): kept in driver_faults (%s)", (unsigned long long)cs->key,
+                            first.result, x.why ? x.why : "made and refused", g_csr_faults.path);
+    if (x.adapted) vk.vkDestroyShaderModule(V.dev, x.adapted, NULL);   // (a pipeline made from it keeps what it needs)
+    if (r) { x.out.p = VK_NULL_HANDLE; x.out.result = first.result; }
+    return x.out;
+}
 // A new compute entry g (busy) made and published. async: a frame-path miss made on an asynchronous thread (cs_queue), its time not the frame's
 static void cs_build(gval *g, vka_shader *cs, const vka_layout *lay, uint64_t umask, uint64_t smask, int prewarm, int async) {
     pc_open();
@@ -3197,7 +3239,12 @@ static void cs_build(gval *g, vka_shader *cs, const vka_layout *lay, uint64_t um
         static _Atomic int n; if (atomic_fetch_add(&n, 1) < 16) VRED("compute program %016llx takes %u bytes of shared memory, the device at most %u: not made, its dispatches are skipped (the first 16 are logged; the count is in the pipeline line)", (unsigned long long)cs->key, cs->e->shared, V.props.limits.maxComputeSharedMemorySize);
     } else {
         int predict = g_pred_on && (cs->memu == 1 || cs->memu == 3) && !(umask | smask);
-        if (!predict || !ps_load_cs(cs, lay, prewarm, &built)) built = cs_create(g_pc, 0, cs, lay, umask, smask, 1);
+        int retry = !(umask | smask) && VKA_ENV("DM_VK_CS_RETRY", 1);
+        if (retry && csr_listed(cs)) built.result = VK_ERROR_UNKNOWN;   // (every try refused it on this driver before: not sent again)
+        else {
+            if (!predict || !ps_load_cs(cs, lay, prewarm, &built)) built = cs_create(g_pc, 0, cs, lay, umask, smask, 1);
+            if (retry && built.result == VK_ERROR_UNKNOWN) built = cs_retry(cs, lay, built);   // (the driver's compiler refused it; out of memory and a lost device are not that)
+        }
         cs_measure(prewarm ? CS_PREP : async ? CS_ASYNC : CS_FRAME, built.fb, built.result, built.driver_ns, (umask | smask) != 0);
     }
     VkPipeline p = built.p; VkResult r = built.result;
@@ -3386,6 +3433,6 @@ static int hc_finish(unsigned made) {
     return ok;
 }
 #include "vka_prediction.inc"
-VkPipeline vka_cs_pipeline_frame(vka_shader *cs, const vka_layout *lay) { int made; return cs_obtain(cs, lay, 0, &made, 0, 0, 1); }
-VkPipeline vka_cs_pipeline_img(vka_shader *cs, const vka_layout *lay, uint64_t umask, uint64_t smask) { int made; return cs_obtain(cs, lay, 0, &made, umask, smask, 1); }
+VkPipeline vka_cs_pipeline_frame(vka_shader *cs, const vka_layout *lay, int may_skip) { int made; return cs_obtain(cs, lay, 0, &made, 0, 0, may_skip); }
+VkPipeline vka_cs_pipeline_img(vka_shader *cs, const vka_layout *lay, uint64_t umask, uint64_t smask, int may_skip) { int made; return cs_obtain(cs, lay, 0, &made, umask, smask, may_skip); }
 #endif

@@ -57,6 +57,18 @@ Rows you set are written into the log of the next run (`[adv]` lines), so a shar
 - **What to expect:** vegetation ends nearer and appears as you walk, with its shadows.
 - **Default:** Auto.
 
+### Shadow layers
+- **What it does:** Ocarina of Time only. Draws the moving shadows in two or one layers instead of three. Also in the game's options.
+- **When to toggle:** the game is slow in a field or town.
+- **What to expect:** shadows near Link are coarser.
+- **Default:** Auto.
+
+### Grass density
+- **What it does:** Ocarina of Time only. Draws 75, 50 or 35 % of the grass blades. It applies the next time the game starts.
+- **When to toggle:** the game is slow where there is a lot of grass.
+- **What to expect:** lawns look thinner up close.
+- **Default:** Auto.
+
 ### Model detail distance
 - **What it does:** Ocarina of Time only. Makes people, buildings and props switch to simpler models nearer: 0.75, 0.5 or 0.3 of the game's distance. Also an in-game slider.
 - **When to toggle:** the game is slow in a town or field. It does not lower the object count, so a gain would show as GPU time only; not confirmed yet.

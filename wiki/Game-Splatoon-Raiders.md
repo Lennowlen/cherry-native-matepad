@@ -9,7 +9,7 @@ Splatoon Raiders starts on the phone and runs, but it is not playable yet: the f
 | | |
 |---|---|
 | Version | update 65536 (over the base game) |
-| Status | Boots and runs. Not playable yet (very low frame rate) |
+| Status | Playable with issues: some dialogue text is missing, 30 to 35 fps on the rewards page (issue 38) |
 | Frame rate | Very low. Exact figures per phone are not measured yet |
 | Driver | System driver: a white scene was seen. Turnip: runs; no comparison yet ([GPU drivers](GPU-Drivers)) |
 | Memory | The game maps a large memory region (8.5 GB peak on a Mac). Not measured on a phone, so 12 GB or 16 GB is the safe choice |

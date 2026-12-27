@@ -137,6 +137,33 @@ if(NX_LSFG)
   list(APPEND GFX_C ${LSFG_C})
 endif()
 
+# ZeroFG frame generation (dm/third_party/zerofg, ZeroFG 1.3.0, used under Apache-2.0: android/NOTICE.md), the generator that needs no Lossless.dll (vka_fg_zerofg.c,
+# DM_FG_BACKEND). On by default; -DNX_ZEROFG=OFF (Gradle -PnxZerofg=false) leaves it out. It rides on the LSFG path's pacing (lsfg/lsfg_pacer.c), so NX_LSFG=OFF leaves it
+# out too. Only its shipped SPIR-V is used (ZEROFG_PREBUILT_SHADERS forced ON): no glslang or spirv-opt runs, whatever the build machine has on its PATH
+option(NX_ZEROFG "ZeroFG frame generation (dm/third_party/zerofg)" ON)
+if(NX_ZEROFG AND NOT NX_LSFG)
+  message(STATUS "NX_ZEROFG needs NX_LSFG (the shared pacer): ZeroFG left out")
+  set(NX_ZEROFG OFF)
+endif()
+if(NX_ZEROFG)
+  enable_language(CXX)
+  set(ZEROFG_PREBUILT_SHADERS ON CACHE STRING "Use the shipped SPIR-V in shaders/prebuilt: AUTO, ON or OFF" FORCE)
+  set(ZEROFG_VULKAN_HEADERS_DIR ${TP}/vulkan-headers/include CACHE PATH "The Vulkan headers (no find_package(Vulkan); vulkan.h itself is the NDK's)" FORCE)
+  add_subdirectory(${ROOT}/../dm/third_party/zerofg ${CMAKE_CURRENT_BINARY_DIR}/zerofg EXCLUDE_FROM_ALL)
+  target_compile_options(zerofg PRIVATE -O2 -w -fvisibility=hidden)   # third-party code, as the others here
+  if(NX_VK_MALI)   # the Mali engine has its own wrapper
+    list(APPEND GFX_C ${VKA}/vka_zerofg.cpp)
+  else()
+    list(APPEND GFX_C ${VKA}/zerofg/zerofg_c.cc)
+  endif()
+endif()
+function(nxhost_zerofg tgt)
+  if(NX_ZEROFG)
+    target_compile_definitions(${tgt} PRIVATE NX_ZEROFG)
+    target_link_libraries(${tgt} PRIVATE zerofg::zerofg)
+  endif()
+endfunction()
+
 # libvpx (VP8 / VP9 movies), as the Makefile builds it: its arm64 configuration is plain NEON C
 file(GLOB_RECURSE VPX_C CONFIGURE_DEPENDS ${TP}/libvpx/*.c)
 add_library(vpx STATIC ${VPX_C})
@@ -174,6 +201,7 @@ function(nxhost_add tgt game)
   add_library(${tgt} SHARED ${HOST_C} ${GFX_C} ${ASM_OUT} ${GAME_H} ${SEED_H})
   add_dependencies(${tgt} ${tgt}_seed)
   target_link_libraries(${tgt} PRIVATE peanuts_rt)   # PEANUTS: the companion runtime
+  nxhost_zerofg(${tgt})
   set_target_properties(${tgt} PROPERTIES LINKER_LANGUAGE CXX)   # PEANUTS: link with the C++ driver so libc++ comes in (the host is C)
   target_include_directories(${tgt} PRIVATE ${GEN}/${game} ${GFX}/nvn/include ${TP}/vulkan-headers/include ${TP}/libvpx ${TP}/libvpx/config ${TP}/dav1d/include ${TP}/stb_vorbis ${HOST} ${NX_COOP_VENDOR_DIR} $<$<BOOL:${NX_VK_MALI}>:${ROOT}/dm/peanuts/third_party/bc_decoder>)
   # DM_NUP_ZSTD: compressed files of a NUP container are decompressed with zstddec (dm/host/nup_image.h)
@@ -207,6 +235,7 @@ function(nxhost_add_generic tgt)
     COMMENT "generic host schema stamp")
   add_library(${tgt} SHARED ${HOST_C} ${GFX_C} ${ASM_OUT} ${PROFILE_DIR}/profile_rt.c ${SCHEMA_H})
   target_link_libraries(${tgt} PRIVATE peanuts_rt)
+  nxhost_zerofg(${tgt})
   set_target_properties(${tgt} PROPERTIES LINKER_LANGUAGE CXX)
   target_include_directories(${tgt} PRIVATE ${GEN_INC} ${GEN} ${PROFILE_DIR} ${GFX}/nvn/include ${TP}/vulkan-headers/include ${TP}/libvpx ${TP}/libvpx/config ${TP}/dav1d/include ${TP}/stb_vorbis ${HOST} ${NX_COOP_VENDOR_DIR} $<$<BOOL:${NX_VK_MALI}>:${ROOT}/dm/peanuts/third_party/bc_decoder>)   # (the co-op module, as the per-title hosts)
   target_compile_definitions(${tgt} PRIVATE _GNU_SOURCE DM_NUP_ZSTD DM_NSP_DIRECT PN_AMIIBO NX_COOP_VENDOR=${NX_COOP_VENDOR} $<$<BOOL:${NX_LSFG}>:NX_LSFG> $<$<BOOL:${NX_VK_MALI}>:NX_VK_MALI> $<$<BOOL:${NX_VK_LEGACY}>:NX_VK_LEGACY>)   # PEANUTS: DM_NSP_DIRECT (the reader of dumps is linked: NSP_C above), PN_AMIIBO (loader.c's hook into peanuts_amiibo.c)
@@ -249,6 +278,8 @@ target_compile_options(hook_impl PRIVATE -O2 -w)
 # Each driver namespace preloads hook_impl, not main_hook. Its Binder annotation
 # must be in that namespace's global lookup group to satisfy a driver's imports.
 target_link_options(hook_impl PRIVATE -Wl,-z,global)
+# 353 (issue 42): keep linkernsbypass's android_* pointers out of the -z global library's exports: they shadowed the system functions of those names (Android 10).
+target_link_options(hook_impl PRIVATE -Wl,--exclude-libs,libnx_linkernsbypass.a)
 set_target_properties(hook_impl PROPERTIES CXX_VISIBILITY_PRESET hidden)
 target_link_libraries(hook_impl PRIVATE nx_linkernsbypass android log dl)
 add_library(main_hook SHARED ${ADT}/src/hook/main_hook.c)

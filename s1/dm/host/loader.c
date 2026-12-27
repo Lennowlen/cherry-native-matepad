@@ -355,7 +355,7 @@ static void install_key_page(module_t *m) {
         uint64_t off = m->fps_limit_state_off;
         uint64_t end = m->patch_off > 0 ? (uint64_t)m->patch_off : m->back_off ? m->back_off : m->image_size;
         if (off && (m->fps_state_off || off % 0x4000 || off != m->key_page_off + m->key_page_size ||
-                    off >= end || end - off < sizeof(uint32_t) || off >= m->size || m->size - off < sizeof(uint32_t)))
+                    off >= end || end - off < 2 * sizeof(uint32_t) || off >= m->size || m->size - off < 2 * sizeof(uint32_t)))
             die("%s: frame limit state word out of range", m->name);
         dm_fps_limit_state = off ? (uint32_t *)(m->base + off) : NULL;
     }

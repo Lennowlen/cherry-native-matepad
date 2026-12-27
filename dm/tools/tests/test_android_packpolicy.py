@@ -65,11 +65,11 @@ class Policy(unittest.TestCase):
     def reasons(self, *lines):
         return [l.split('\t')[:2] for l in self.run_on(*lines)[:-1]]
 
-    def test_heat_never_pauses(self):   # heat only reduces the workers (to one from SEVERE); no thermal status, with or without Go on anyway, pauses the job
+    def test_heat_never_pauses(self):   # heat only reduces the workers (to two at most from CRITICAL); no thermal status, with or without Go on anyway, pauses the job
         rows = [f'80 0 {th} {was} {ov}' for th in range(7) for was in ('-', 'thermal') for ov in (0, 1)]
         self.assertEqual(set(r[0] for r in self.reasons(*rows)), {'-'})
         self.assertEqual(set(r[1] for r in self.reasons(*rows)), {'false'})   # no heat pause, so nothing for Go on anyway to lift
-        self.assertEqual(self.run_on('workers 6 0', 'workers 6 2', 'workers 6 3', 'workers 6 4', 'workers 0 0', 'workers 6 6')[:6], ['6', '6', '1', '1', '1', '1'])
+        self.assertEqual(self.run_on('workers 6 0', 'workers 6 2', 'workers 6 3', 'workers 6 4', 'workers 0 0', 'workers 6 6')[:6], ['6', '6', '6', '2', '1', '2'])
 
     def test_battery(self):   # below 20 % on battery pauses, and says battery, whatever the heat
         self.assertEqual(self.reasons('19 0 0 - 0', '19 1 0 - 0', '20 0 0 - 0', '10 0 3 - 1'),
@@ -97,7 +97,7 @@ class Policy(unittest.TestCase):
 
     def test_every_pause_logged(self):   # every way the job pauses or stops by itself writes a [pack] line to the step's log (stepLog), not only logcat
         src = SERVICE.read_text(encoding='utf-8')
-        for what in ('"pausing: timeout:', '"pausing: refused:', '"paused: " + stopReason', '"the tool did not stop within 20 s of the "', '"stopping: the step was ended by Android "',
+        for what in ('"pausing: timeout:', '"pausing: refused:', '"paused: " + stopReason', '"the tool did not stop within " + grace / 1000 + " s of the "', '"stopping: the step was ended by Android "',
                      '"going on after Android ended the job\'s process', '"pause asked (from "', '"going on anyway: the heat pause is lifted'):
             self.assertIn('stepLog(', src[src.index(what) - 40:src.index(what)], what)
 

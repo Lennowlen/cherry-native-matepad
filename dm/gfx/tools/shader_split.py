@@ -79,10 +79,10 @@
 # Memory: the shaders are deduplicated by key as they are found (Shaders), and a large compressed container is inflated into a temporary file rather than memory (idrk_shaders); a file of
 #   RomFS over LARGE bytes prints 'progress: <done>/<total> <n>%' as it is read, when the scan runs in this process (J=1)
 # Pair table: (vertex key, pixel key) of every BNSH variation (every Unity program); dmsh_build uses it to give vertex shaders the outputs their pixel shaders read but they do not write (see dmsh_build.py vs_pad)
-import base64, collections, concurrent.futures as cf, functools, glob, hashlib, heapq, itertools, json, os, pickle, posixpath, re, struct, subprocess, sys, time, zlib
+import base64, collections, concurrent.futures as cf, ctypes, functools, glob, hashlib, heapq, io, itertools, json, os, pickle, posixpath, re, struct, subprocess, sys, threading, time, zlib
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '../../tools'))
 from typing import NoReturn
-from romfs import os, open, is_image, file_identity, refresh_mounts
+from romfs import os, open, is_image, file_identity, refresh_mounts, sequential_archive
 import nup
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '../../games')); import game as _game
 from profile_guess import glsl_sources
@@ -189,9 +189,9 @@ EMPTY_RECORD = b'BTCDBTCD' + bytes(0x30)   # a shader whose code the package doe
 
 def record_problem(ctl, code):
     """Why the shader's record would not read back as one record (dmsh_build.py cuts the package at each 'BTCDBTCD' and the record at the control magic), or None"""
-    rec = package_record(ctl, code)
-    if rec.find(CTL_MAGIC) != 0x38 + len(code): return 'the control magic appears in the code area, dmsh_build would split the record wrongly'
-    if rec.count(b'BTCDBTCD') != 1: return 'the record separator appears inside the record'
+    body = code + ctl   # what follows the record's header, which ends in eight zeros: neither pattern can start in it
+    if body.find(CTL_MAGIC) != len(code): return 'the control magic appears in the code area, dmsh_build would split the record wrongly'
+    if b'BTCDBTCD' in body: return 'the record separator appears inside the record'
     return None
 
 def keep_set():
@@ -223,6 +223,7 @@ class Shaders:
     as a list's would. A key found twice with other bytes ends the split (as uniq_keys did). .uniq: {key: entry}; .seen: (where, stage, key) of every one, for var_pairs"""
     def __init__(self): self.uniq, self.seen = {}, []
     def append(self, item):
+        if STOPPED and STOPPED(): raise KeyboardInterrupt
         where, st, ctl, code = item
         key = skey(ctl, code); self.seen.append((where, st, key))
         old = self.uniq.get(key)
@@ -809,22 +810,53 @@ def pacx4_parts(d, label):
     return out
 
 IDRK, PDRK = b'IDRK0000', b'PDRK0000'
-def idrk_entries(d):
+def idrk_entries(d, o=0, end=None):
     """Koei Tecmo RDB data files (Hyrule Warriors: Age of Calamity: asset/*.rdb.bin*, asset/data/*.file) are a run of IDRK entries: 'IDRK0000', u64 entry length, u64 stored length, u64 length,
     u32 0, u32 file KTID, u32 type KTID, u32 flags, a few parameter words, and the stored data at the end of the entry. Entries follow each other directly, some after padding (to 64 KB).
     ROMANCE OF THE THREE KINGDOMS 8 REMAKE's RDB (0002/root.rdb and system.rdb, indexed by .rdx) keeps the entries in .fdata files named by KTID, each starting with 'PDRK0000' and u64 0x10
     (its length), and in data/*.file as before; its entries have u32 1 or 0 where Age of Calamity's have 0, and pad to 16 bytes.
-    → (start of the stored data, its end, flags, its inflated length) for each entry"""
-    o = 0
+    → (start of the stored data, its end, flags, its inflated length) for each entry that starts in o..end"""
+    end = len(d) if end is None else end
     while o + 0x30 <= len(d):
-        if d[o:o + 8] != IDRK:
+        searched = d[o:o + 8] != IDRK
+        if searched:
             o = d.find(IDRK, o)
-            if o < 0: return
+            if o < 0 or o + 0x30 > len(d): return
+        if o >= end: return
         esz, csz = struct.unpack_from('<QQ', d, o + 8)
+        if searched and (esz < 0x30 or csz > esz - 0x30 or o + esz > len(d)): o += 8; continue   # the magic in other bytes, not an entry
         # the entry holds its 0x30-byte header and its stored data: a shorter length is a damaged file, and one of 0 would be read again without end
         if esz < 0x30 or csz > esz - 0x30: red(f'IDRK entry at {o:#x}: an entry of {esz:#x} bytes with {csz:#x} stored')
         yield o + esz - csz, o + esz, struct.unpack_from('<I', d, o + 0x2c)[0], struct.unpack_from('<Q', d, o + 0x18)[0]
         o += esz
+
+INFLATE_BATCH = 32   # at most 512 KiB inflated per batch (16 KiB per chunk)
+INFLATE_WINDOW = 8 << 20   # chunk_runs: stored bytes read at once
+INFLATE_J = min(4, os.cpu_count() or 1)   # threads that inflate one large container (zlib and LZ4 release the GIL); past four the phone gains nothing
+
+def chunk_runs(d, a, b, head):
+    """The stored chunks of an IDRK entry (idrk_data) at d[a:b], in order, as lists of memoryviews: a chunk is some 10 KB, so INFLATE_WINDOW bytes are read at a time (Pokemon
+    Pokopia's .fdata has 550,749 chunks; two reads each took a tenth of its split). head: the bytes before a chunk's stream, which start with its stored length (u16 with
+    head 10, else u32); a zero length ends the entry"""
+    fmt, need = '<H' if head == 10 else '<I', 0
+    if b > len(d): raise zlib.error('truncated IDRK entry')
+    while a + 4 <= b:
+        buf = memoryview(d[a:min(b, a + max(INFLATE_WINDOW, need))])
+        at, need, run = 0, 0, []
+        while a + at + 4 <= b:
+            if at + 4 > len(buf): need = 4; break
+            n = struct.unpack_from(fmt, buf, at)[0]
+            if not n:
+                if run: yield run
+                return
+            if a + at + head + n > b: raise zlib.error('truncated IDRK chunk')
+            if at + head + n > len(buf): need = head + n; break
+            run.append(buf[at + head:at + head + n]); at += head + n
+            if len(run) == INFLATE_BATCH:
+                yield run
+                run = []
+        if run: yield run
+        a += at
 
 def idrk_data(d, a, b, flags, head=None, sink=None):
     """An entry's data. Flag 0x100000 alone = zlib in chunks (Age of Calamity): u32 stored length + a zlib stream each, a zero length ends; the chunks inflate to at most 16 KB.
@@ -835,23 +867,63 @@ def idrk_data(d, a, b, flags, head=None, sink=None):
     import zlib
     new, lz4b = flags & 0x400000, flags & 0x500000 == 0x500000
     if not flags & 0x500000: return d[a:min(b, a + head) if head else b]
+    if lz4b:
+        import lz4.block
+        undo = lambda c: lz4.block.decompress(c, uncompressed_size=0x4000)
+    else:
+        def undo(c):
+            dec = zlib.decompressobj()
+            data = dec.decompress(c, 0x4001)
+            if len(data) > 0x4000 or not dec.eof: raise zlib.error('oversized or truncated IDRK chunk')
+            return data
+    if head:
+        if a + 4 > b: return b''
+        cs = struct.unpack_from('<H' if new else '<I', d, a)[0]; a += 10 if new else 4
+        if not cs: return b''
+        if a + cs > b: raise zlib.error('truncated IDRK chunk')
+        return undo(d[a:a + cs])[:head] if lz4b else zlib.decompressobj().decompress(d[a:a + min(cs, 1024)], head)
     out = []
-    while a + 4 <= b:
-        if new: cs = struct.unpack_from('<H', d, a)[0]; a += 10
-        else: cs = struct.unpack_from('<I', d, a)[0]; a += 4
-        if not cs: break
-        if lz4b:
-            import lz4.block
-            r = lz4.block.decompress(d[a:a + cs], uncompressed_size=0x4000)
-            if head: return r[:head]
-        elif head: return zlib.decompressobj().decompress(d[a:a + min(cs, 1024)], head)
-        else: r = zlib.decompress(d[a:a + cs])
-        if sink is not None: sink.write(r)
-        else: out.append(r)
-        a += cs
+    put = sink.write if sink is not None else out.append
+    part = lambda run: b''.join(map(undo, run))
+    runs = chunk_runs(d, a, b, 10 if new else 4)
+    if b - a < 1 << 20 or INFLATE_J < 2:
+        for run in runs: put(part(run))
+    else:
+        with cf.ThreadPoolExecutor(INFLATE_J) as ex:
+            # A compressed window can expand to gigabytes. Limit both the write
+            # size and the number of completed writes waiting for a slow sink.
+            pending = collections.deque()
+            for run in runs:
+                pending.append(ex.submit(part, run))
+                if len(pending) >= 2 * INFLATE_J: put(pending.popleft().result())
+            while pending: put(pending.popleft().result())
     return None if sink is not None else b''.join(out)
 
-def idrk_shaders(path, label, out):
+IDRK_PART = 48 << 20   # idrk_jobs: stored bytes a range
+
+def idrk_jobs(files):
+    """files with each IDRK file larger than two IDRK_PART cut, at its place, into ranges of whole entries, one scan job each: (path, rel, ('IDRK', start, end)). Pokemon Pokopia keeps
+    26,000 shader containers in one .fdata of 2.4 GB, which kept one core busy for most of its split while the others had nothing left. A file whose entries do not read
+    stays one job, which says why"""
+    from romfs import mmap
+    out = []
+    for f in files:
+        jobs = []
+        try:
+            if os.path.getsize(f[0]) > 2 * IDRK_PART and not sequential_archive(f[0]):
+                with open(f[0], 'rb') as fh:
+                    if fh.read(8) in (IDRK, PDRK):
+                        with mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as d:
+                            lo = 0
+                            for _, b, _, _ in idrk_entries(d):
+                                if b - lo >= IDRK_PART: jobs.append((*f, ('IDRK', lo, b))); lo = b
+                            if lo < len(d): jobs.append((*f, ('IDRK', lo, len(d))))
+        except (OSError, ValueError, struct.error, SystemExit):
+            jobs = []   # planning is optional: the whole file is one job, whose scan says what is wrong once
+        out += jobs or [f]
+    return out
+
+def idrk_shaders(path, label, out, start=0, end=None):
     """Koei Tecmo's KTGL keeps its shaders in G2S containers ('_S2G3000', type KTID 0x7bcd279f in Age of Calamity: 23,108 entries in three RDB files, 2.3 GB inflated), each a material's variations
     as GLSLC compiler outputs (glslc_shaders). One '_DOK0000' container (type KTID 0x20a6a0bb, the engine's system resources; once in system.rdb.bin and once in the update's .bin1) holds 151 bare
     GLSLC outputs without a G2S wrapper, among them 21 shaders the first battle draws. No other entry type holds any. The RDB files are up to 3.8 GB, so they are mapped rather than read,
@@ -860,9 +932,9 @@ def idrk_shaders(path, label, out):
     from romfs import mmap
     import tempfile
     with open(path, 'rb') as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as d:
-        at = InFile(label, len(d))
-        for a, b, flags, n in idrk_entries(d):
-            at.now(a)
+        at = InFile(label, (len(d) if end is None else end) - start)
+        for a, b, flags, n in idrk_entries(d, start, end):
+            at.now(a - start)
             if idrk_data(d, a, b, flags, 4) not in (b'_S2G', b'_DOK'): continue
             where = f'{label}#IDRK@{a:#x}'
             if n > SPOOL and flags & 0x500000:
@@ -874,7 +946,8 @@ def idrk_shaders(path, label, out):
 
 SPOOL = 32 << 20   # idrk_shaders: a container larger than this inflates into a temporary file
 LARGE = 256 << 20   # InFile: a file larger than this shows its progress as it is read
-AT = None   # (files done, files in all) while pooled scans in this process (J=1): InFile's count
+AT = None   # (files done, files in all) while pooled scans: InFile's count; (0, 0) in a worker interpreter, whose lines the parent completes (Interpreters)
+STOPPED = None   # in a worker interpreter (serve): whether the parent asked it to stop
 
 class InFile:
     """Progress inside one large file (the phone's card sat still for minutes on Pokopia's 2.38 GiB .fdata): 'progress: <done>/<total> <n>%' at most every 2 s, the files'
@@ -1036,22 +1109,48 @@ def kpka_jobs(files, parts=64):
     jobs += [(p_, r_, tuple(es)) for (p_, r_), es in cur.items()]
     return jobs, {p for p, _ in paks}
 
-SDF_LAYOUTS = ((0x10, 0x108, 0, 8), (0x18, 0x110, 8, 0x58), (0x18, 0x110, 8, 0x60))   # (first entry, entry length, the stage record's lengths at, its control section at), sdf_shaders
+SDF_LAYOUTS = ((0x10, 0x108, 0, 8), (0x10, 0x110, 8, 0x58), (0x18, 0x110, 8, 0x58), (0x18, 0x110, 8, 0x60), (0x10, 0x108, 8, 0x58))   # (first entry, entry length, the stage record's lengths at, its control section at), sdf_shaders
+def _stage_matches(st, ctl, code):
+    if nvn2_ctl(ctl):
+        got = nvn2_stage(ctl, code)
+        return got == st or (st, got) == ('hs', 'ms')
+    return st == 'cs' or sph_stage(code) == st
+
 def sdf_layout(d, n, label):
     """The one SDF_LAYOUTS entry under which every stage offset of every entry leads to a control section; every layout is SDF version 1"""
-    def fits(lay):
+    def fits(lay, check_stage=False):
         base, size, lens, at = lay
-        if base + size * n > len(d): return False
-        offs = [o for i in range(n) for o in struct.unpack_from('<6Q', d, base + size * i + 0x10) if o]
-        return bool(offs) and all(o + at + 4 <= len(d) and d[o + at:o + at + 4] == CTL_MAGIC for o in offs)
+        end = base + size * n
+        if end > len(d): return False
+        any_off = False
+        for i in range(n):
+            offs = struct.unpack_from('<6Q', d, base + size * i + 0x10)
+            for st, o in zip(SDF_STAGES, offs):
+                if not o: continue
+                any_off = True
+                if o < end or o + at + 4 > len(d) or d[o + at:o + at + 4] != CTL_MAGIC: return False
+                if check_stage:
+                    if o + lens + 8 > len(d): return False
+                    nctl, ncode = struct.unpack_from('<II', d, o + lens)
+                    if o + at + nctl + ncode > len(d): return False
+                    ctl, code = d[o + at:o + at + nctl], d[o + at + nctl:o + at + nctl + ncode]
+                    if not _stage_matches(st, ctl, code): return False
+        return any_off
     lay = [x for x in SDF_LAYOUTS if fits(x)]
+    if len(lay) > 1:
+        narrowed = [x for x in lay if fits(x, check_stage=True)]
+        if len(narrowed) == 1: return narrowed[0]
+        if n == 1 and narrowed and len({(b, l, a) for b, _, l, a in narrowed}) == 1:
+            return max(narrowed, key=lambda x: x[1])
     if len(lay) != 1: red(f'{label}: the SDF entries fit {len(lay)} of the {len(SDF_LAYOUTS)} known layouts')
     return lay[0]
 
 def sdf_shaders(d, label):
-    """RE Engine shader definition ('SDF\\0'): u16 version 1, u16 entry count, then one of three layouts (sdf_layout picks the one the file's offsets fit). Each entry has six u64 offsets at +0x10
+    """RE Engine shader definition ('SDF\\0'): u16 version 1, u16 entry count, then one of five layouts (sdf_layout picks the one the file's offsets fit). Each entry has six u64 offsets at +0x10
     (vertex, hull, domain, geometry, pixel, compute; 0 = no stage), each to a stage record of {u32 control length, u32 code length} followed by the control section and the code area. Compute code has no header.
     · Monster Hunter Rise (2,685 SDF files in its PAKs, SDK 11) and Ghost Trick: a u64, then 0x108-byte entries from +0x10; the record is the two lengths, then the control section.
+    · Street Fighter 6 (Switch 2, NVN2): a u64, then 0x108-byte entries from +0x10 with PRAGMATA's 0x58-byte stage record headers (lengths at +8).
+    · Kunitsu-Gami: Path of the Goddess (Switch 2, NVN2): a u64, then PRAGMATA's 0x110-byte entries from +0x10 with 0x58-byte stage record headers.
     · PRAGMATA (759 files, Switch 2, NVN2): two u64s, then 0x110-byte entries from +0x18 (entry +0: the offset of its name); the record is a 0x58-byte header, the lengths at +8 after a u64 hash,
       then the control section.
     · Resident Evil 4 (Switch 2, NVN2; 23 of its 821 SDF files hold entries, 20,311 stage records): PRAGMATA's entries, with a 0x60-byte record header (the control section at +0x60).
@@ -1452,10 +1551,11 @@ def viper_zip_member(z, info):
     if zlib.crc32(out) & 0xFFFFFFFF != info.CRC: red(f'{info.filename}: CRC mismatch after the LZ4 chunks')
     return bytes(out)
 
-def zip_member(z, name):
-    """A zip member's data: zipfile's, or viper_zip_member's for a member the directory calls stored at another size than its file size (Star Fox)"""
+def zip_member(z, name, viper=True):
+    """A zip member's data: zipfile's, or viper_zip_member's for a member the directory calls stored at another size than its file size (Star Fox).
+    viper False: the archive is a plain zip, whose stored members may carry alignment padding (Saber: SnowRunner); zipfile reads the original size and checks its CRC"""
     info = z.getinfo(name)
-    if info.compress_type == 0 and info.compress_size != info.file_size: return viper_zip_member(z, info)
+    if viper and info.compress_type == 0 and info.compress_size != info.file_size: return viper_zip_member(z, info)
     return z.read(name)
 
 def viper_shader(d, label):
@@ -1472,6 +1572,78 @@ def viper_shader(d, label):
     if why := check(label, st, ctl, code): red(f'{label} ({st}): {why}')
     return [(f'{label}#VIPER', st, ctl, code)]
 
+def saber_sdc_blocks(d, label, combined):
+    """Saber's Switch caches use either a dated, single-stream header or an index followed by consecutive zlib streams."""
+    first, second, third = field(d, '<3I', 0, label)
+    if combined:
+        if first != 20230112 or second != len(d) - 12 or not 0 < third <= 1 << 30:
+            red(f'{label}: invalid combined shader cache header')
+        streams = [(12, second, third)]
+    else:
+        data = len(d) - third
+        if not 16 <= data <= len(d) or not 0 < first <= (data - 16) // 8:
+            red(f'{label}: invalid indexed shader cache header')
+        streams, at, index_count, offset = [], 16, 0, data
+        for i in range(first):
+            size, entries = field(d, '<2I', at, label)
+            at += 8
+            if at + entries * 12 > data or not 0 < size <= len(d) - offset:
+                red(f'{label}: invalid shader cache block {i}')
+            # Equal hashes can carry different suffixes. Each index entry is
+            # hash, decoded size, suffix length, then that many bytes.
+            for _ in range(entries):
+                at += 12 + field(d, '<I', at + 8, label)[0]
+                if at > data: red(f'{label}: invalid shader cache block {i}')
+            streams.append((offset, size, None))
+            index_count += entries
+            offset += size
+        if at != data or index_count != second or offset != len(d):
+            red(f'{label}: shader cache block sizes do not fill the file')
+    for offset, size, expected in streams:
+        where = f'{label} block at {offset:#x}'
+        budget = expected if expected is not None else min(1 << 30, max(1 << 20, 256 * size))
+        decoder = zlib.decompressobj()
+        try:
+            body = decoder.decompress(d[offset:offset + size], budget + 1)
+        except zlib.error as e:
+            red(f'{where}: invalid zlib stream ({e})')
+        if not decoder.eof or decoder.unused_data or len(body) > budget or (expected is not None and len(body) != expected):
+            red(f'{where}: zlib stream does not match its declared or bounded size')
+        yield offset, body
+
+def saber_sdc_kind(name):
+    """Return 'combined' or 'indexed' for Saber's Switch / Switch 2 shader caches, or None."""
+    base = name.replace('\\', '/').rsplit('/', 1)[-1].lower()
+    if base in ('shadercachenx.sdc', 'shadercacheounce.sdc'):
+        return 'combined'
+    if base.startswith(('common_nx64_', 'nx64_', 'common_ounce64_', 'ounce64_')) and base.endswith('.sdc'):
+        return 'indexed'
+    return None
+
+def saber_sdc_shaders(d, label, combined):
+    """Byte-packed stages. Four u64s before the NVN/NVN2 control give control offset (0x20), control length, code length and code offset."""
+    out = []
+    for block, body in saber_sdc_blocks(d, label, combined):
+        end = 0
+        for magic in re.finditer(re.escape(CTL_MAGIC), body):
+            c = magic.start()
+            if c < end + 0x20 or field(body, '<Q', c - 0x20, label)[0] != 0x20: continue
+            where = f'{label}#SDC@{block:#x}:{c - 0x20:#x}'
+            nctl, ncode, pcode = field(body, '<3Q', c - 0x18, where)
+            is_nvn2 = c + NVN2_KEY_CTL <= len(body) and nvn2_ctl(body[c:c + NVN2_KEY_CTL])
+            min_ctl = NVN2_KEY_CTL if is_nvn2 else 0x754
+            if nctl < min_ctl or pcode != 0x20 + nctl or not ncode:
+                red(f'{where}: invalid shader record lengths')
+            ctl = span(body, c, nctl, where)
+            code = span(body, c + nctl, ncode, where)
+            st = nvn2_stage(ctl, code) if is_nvn2 else glslc_stage(ctl, code)
+            why = check(where, st, ctl, code) if st else 'unknown stage'
+            if why: red(f'{where}: {why}')
+            out.append((where, st, ctl, code))
+            end = c + nctl + ncode
+    if not out: red(f'{label}: no NVN shader records in the cache')
+    return out
+
 def zip_jobs(files, parts=64):
     """Every member of every zip archive in ranges of about equal length (Portal: the whole game in game.zip, 41,416 members, 4.6 GB inflated, Deflate or stored; its GLSLC outputs are the
     221 nxcontent/nvsb/*.nvsb files, but no name is relied on). → ([(path, rel, (ZIP, members)), …], the zip paths). An archive zipfile cannot read is scanned as one file, as before"""
@@ -1486,6 +1658,13 @@ def zip_jobs(files, parts=64):
         try:
             with open(p, 'rb') as source, zipfile.ZipFile(source) as z: zs.append((p, r, [(i.filename, i.file_size) for i in z.infolist() if not i.is_dir()]))
         except (zipfile.BadZipFile, OSError, ValueError) as e: print(f'[RED] /{r}: the zip cannot be read ({e}); scanned as one file', flush=True)
+    taken = {p for p, _, _ in zs}
+    # Saber's Switch / Switch 2 titles pack all shaders in .sdc caches inside .pak ZIPs while other
+    # .pak ZIPs hold tens of gigabytes of textures (.pct) and geometry (.stg). When any ZIP holds a
+    # Saber .sdc cache, all those ZIPs are taken and only their .sdc members are scanned.
+    if any(saber_sdc_kind(nm) for _, _, es in zs for nm, _ in es):
+        zs = [(p, r, [(nm, n) for nm, n in es if nm.lower().endswith('.sdc')]) for p, r, es in zs]
+        zs = [(p, r, es) for p, r, es in zs if es]
     jobs, step = [], sum(n for _, _, es in zs for _, n in es) / parts
     for p, r, es in zs:
         cur, size = [], 0
@@ -1493,15 +1672,19 @@ def zip_jobs(files, parts=64):
             cur.append(nm); size += n
             if size >= step: jobs.append((p, r, (ZIP, tuple(cur)))); cur, size = [], 0
         if cur: jobs.append((p, r, (ZIP, tuple(cur))))
-    return jobs, {p for p, _, _ in zs}
+    return jobs, taken
 
 def zip_shaders(path, rel, names, out):
     """A range of zip members (zip_jobs), each inflated and scanned like a loose file: scan_blob, then whole GLSLC outputs (Portal's .nvsb files: a 0x60-byte 'NVSB' header, then one
     GLSLC output of a vertex and a pixel shader)"""
     import zipfile
     with open(path, 'rb') as source, zipfile.ZipFile(source) as z:
+        source.seek(0); viper = source.read(4) == VZIP
         for nm in names:
-            d = zip_member(z, nm); n = len(out)
+            d = zip_member(z, nm, viper); n = len(out)
+            if (sdc := saber_sdc_kind(nm)) is not None:
+                out.extend(saber_sdc_shaders(d, f'/{rel}/{nm}', combined=sdc == 'combined'))
+                continue
             scan_blob(d, f'/{rel}/{nm}', out)
             if len(out) == n and d[:4] != b'MSHD' and b'\x91\x68\x86\x19' in d: out += glslc_shaders(d, f'/{rel}/{nm}', need=False)
 
@@ -1937,12 +2120,28 @@ def _krak_lib():
 
 class _KrakService:
     """The archive decoder service's interface (android_oodle.Decoder: request, gone, last_log) over liber_dcx.so, for an app whose _dm_pack has no start_oodle (oodle_ask).
-    A stream it refuses is None, like a refusal of the service"""
-    def __init__(self, lib): self.lib, self.gone, self.last_log = lib, False, None
+    A stream it refuses is None, like a refusal of the service. close and the counters are what finish_decoder calls and prints: without them every split that had asked
+    for a stream ended in an AttributeError (The Adventures of Elliot, Hogwarts Legacy)"""
+    def __init__(self, lib):
+        self.lib, self.gone, self.last_log = lib, False, None
+        self.requests = self.input_bytes = self.output_bytes = 0
+        self.request_seconds = 0.0
+    @staticmethod
+    def header(comp):
+        """Whether comp starts with a block header the decoder takes (low nibble 0xC, bits 4 and 5 clear, then the codec). A blind scan asks for many rows of ordinary data:
+        refused here, before an output buffer of their supposed size (up to 256 MiB) is made and cleared"""
+        return len(comp) >= 2 and comp[0] & 0x3f == 0x0c and comp[1] & 0x7f in (5, 6, 10, 11, 12)
     def request(self, comp, n):
         import ctypes as c
+        self.requests += 1; self.input_bytes += len(comp)
+        if not self.header(comp): return None
+        t = time.monotonic()
         out = c.create_string_buffer(n)
-        return out.raw if self.lib.decode(bytes(comp), len(comp), out, n) else None
+        data = out.raw if self.lib.decode(bytes(comp), len(comp), out, n) else None
+        self.request_seconds += time.monotonic() - t
+        if data is not None: self.output_bytes += n
+        return data
+    def close(self, interrupted=False): self.gone = True   # in this process: nothing to stop
 
 def kraken_dcx(comp, n, label):
     """One Oodle Kraken stream of a DCX container. 350: Android's Prepare has no Oodle service in this app (_dm_pack has no start_oodle: ELDEN RING's split stopped at 72 %
@@ -2799,6 +2998,7 @@ def possible_decoder(img):
 def oodle_ask(comp, n):
     """Send one stream to the game's Oodle or LZ5 decoder (hle_oodle.c). Return (bytes or None, host gone)."""
     global _OODLE
+    if STOPPED: raise ValueError('the archive decoder belongs to the split\'s own interpreter')   # a worker interpreter leaves the file to it (serve)
     phone = sys.platform == 'android'
     if _OODLE is None:
         import tempfile
@@ -4237,7 +4437,7 @@ def pixel_input_cover(shaders):
         k = min(ins, key=lambda k: (-len(ins[k] & left), k)); cover.append(k); left -= ins[k]
     return cover
 
-SINGLE_STAGE = ('#CGSB', '#FOUND@', '#NNDX', '#GLSLC@', '#VIPER', '#UE', '#MTSPK@', '#MGFX@', '#NLG', '#PGSO', '#RAW@', '#TFXO@', '#NEEDLE@', '#SNOWDROP@', '#PHYRE@', '#SUMO@', '#NVNSH@', '#RDHS4@', '#RDHS5@')   # sources whose every shader is a program of one stage: GLSLC outputs, Unreal's shader records, MT Framework's shader package (BNSH variations, Unity programs, MSHD and SDF pair theirs);
+SINGLE_STAGE = ('#CGSB', '#FOUND@', '#NNDX', '#GLSLC@', '#VIPER', '#UE', '#MTSPK@', '#MGFX@', '#NLG', '#PGSO', '#RAW@', '#TFXO@', '#NEEDLE@', '#SNOWDROP@', '#PHYRE@', '#SUMO@', '#NVNSH@', '#RDHS4@', '#RDHS5@', '#SDC@')   # sources whose every shader is a program of one stage: GLSLC outputs, Unreal's shader records, MT Framework's shader package (BNSH variations, Unity programs, MSHD and SDF pair theirs);
 # Unreal Engine 3's shader caches (ue3_shaders, '#UE3@'); MonoGame's effects, whose passes may name no vertex shader and keep the one bound (Celeste: 10 of its 13 effects draw through SpriteBatch's vertex shader, which is in main); Next Level Games'
 # archives (Luigi's Mansion 3 makes 5,317 programs of one stage each at boot); PlatinumGames' shader objects (Bayonetta 3: one stage each, pg_shader); control sections loose in main
 # (Advance Wars 1+2: Re-Boot Camp's Bink shaders, raw_shaders), which no file pairs; YEBIS's effect file (tfxo_shaders); and Sumo's Ninty_NX descriptors and NVNsh records, one stage
@@ -4452,7 +4652,10 @@ def ue_record(label, i, fr, s):
     rec = uepak.lslg(s)
     if not rec:
         sage = uepak.sage_record(s)
-        if not sage: red(f'{label}: shader {i} is neither an LSLG record nor an NVN2 one')
+        if not sage and fr in UE_RAY:   # Stellar Blade: a ray tracing entry of another layout stopped the whole split; the host has no ray tracing, as ue_ray_module's
+            print(f'[RED] {label}: shader {i}: {UE_RAY[fr]} shader (frequency {fr}) of an unknown layout, left out', flush=True)
+            return None
+        if not sage: red(f'{label}: shader {i} is neither an LSLG record nor an NVN2 one (frequency {fr}, {len(s)} bytes, starts {bytes(s[:16]).hex()})')
         _, ctl, code = sage
         if ue_ray_module(f'{label}: shader {i}', fr, ctl, code): return None
         st = nvn2_stage(ctl, code)
@@ -4837,6 +5040,9 @@ def scan_file_in(args):
             or ext == '.w3speech' and head[:4] in (b'CPSW', b'CSPW')):
         return rel, {}, set(), {}   # REDengine's cooked assets, collision, sound and speech: its GPU programs are in the RDHS caches
     found = Shaders(); trees = {}
+    if len(args) > 2 and args[2][0] == 'IDRK':   # a range of a large IDRK file (idrk_jobs)
+        idrk_shaders(path, '/' + rel, found, *args[2][1:])
+        return rel, uniq_keys(found), var_pairs(found), {}
     if head and ext.lower() == '.ucas' and len(args) == 2:
         # A physical partition may start with a block from any member. Keep its offsets and map its bytes.
         from romfs import mapped_bytes
@@ -5094,12 +5300,12 @@ def scan_batch(jobs):   # scan_file over a batch of jobs, in a pool worker
 
 SPILL = int(os.environ.get('DM_SPLIT_SPILL', 32 << 20))   # bytes: a worker's pickled result larger than this comes back through a file (scan_batch_spilled)
 
-def scan_batch_spilled(jobs):
+def scan_batch_spilled(jobs, scan=None):
     """scan_batch in a pool worker, its result pickled here: ('b', bytes) when small, ('f', path) of a temporary file holding it when larger than SPILL.
     The pool sends a worker's result back through a pipe in one write; on Windows a write of a very large result (one archive's shaders, hundreds of MB)
     fails with WinError 87 (ERROR_INVALID_PARAMETER) in multiprocessing's PipeConnection, and the split stopped (Pokemon Pokopia, issue #202).
     unspill reads it back in the parent and deletes the file"""
-    data = pickle.dumps(scan_batch(jobs), protocol=pickle.HIGHEST_PROTOCOL)
+    data = pickle.dumps([scan(j) for j in jobs] if scan else scan_batch(jobs), protocol=pickle.HIGHEST_PROTOCOL)
     if len(data) <= SPILL: return 'b', data
     import tempfile
     fd, path = tempfile.mkstemp(prefix='dm_split_', suffix='.pkl')
@@ -5109,12 +5315,27 @@ def scan_batch_spilled(jobs):
         _remove(path); raise
     return 'f', path
 
+def discard_spill(path):
+    try: os.unlink(path)
+    except FileNotFoundError: pass   # the app cache may already have evicted it
+    except OSError as e: print(f'[RED] split could not remove a temporary result: {e}', flush=True)
+
+def discard_pending(pending):
+    """Release unconsumed results even when a worker finishes after the caller stops."""
+    def discard(f):
+        if f.cancelled() or f.exception() is not None: return
+        kind, data = f.result()
+        if kind == 'f': discard_spill(data)
+    for f in pending:
+        f.add_done_callback(discard)
+        f.cancel()
+
 def unspill(v):   # scan_batch_spilled's value → scan_batch's result; a file is deleted once read. Read with ResultUnpickler: only the types a scan result holds
     kind, x = v
     if kind == 'f':
         try:
             with open(x, 'rb') as f: return ResultUnpickler(f).load()
-        finally: _remove(x)
+        finally: discard_spill(x)
     return ResultUnpickler(__import__('io').BytesIO(x)).load()
 
 
@@ -5131,9 +5352,189 @@ class InProcess:
         return f
     def map(self, fn, it): return map(fn, it)
 
+WORKER = '''if 1:
+    import json, os, sys
+    sys.argv, sys.path[:] = json.loads(argv), json.loads(path)
+    _env = json.loads(env)   # the parent's os.environ, which the phone's runner sets (a new interpreter's os reads the C environment)
+    for _k in set(os.environ) - set(_env): del os.environ[_k]
+    for _k, _v in _env.items():
+        if os.environ.get(_k) != _v: os.environ[_k] = _v
+'''
+
+class Interpreters:
+    """J > 1 on Android, where the app may neither fork nor start programs (android/ONDEVICE.md): J worker interpreters of this process (concurrent.interpreters, each
+    with its own GIL; vk_android_build.py's Pool has the same reason), started at the first submit. The interface of the executor pooled_results uses. What a worker
+    could not do (a file it could not read, a batch it failed on, workers that did not start) comes back as None for each such job, which rescue scans in this
+    interpreter: the split's results never depend on what a worker interpreter lacks. A file the game's archive decoder must read is such a file"""
+    def __init__(self, n, common, trees, zdicts):
+        self.n, self.init, self.interps, self.threads, self.waiting, self.sent, self.stop, self.collector = n, (common, trees, zdicts), [], [], {}, 0, None, None
+        self.lock, self.started, self.ended = threading.Lock(), False, False
+        _pool_init(common, trees, zdicts)
+    def __enter__(self): return self
+    def __exit__(self, *exc): self.close()
+
+    def start(self):
+        self.started = True   # even a stop before the collector starts must release the pipe and interpreters
+        try:
+            from concurrent import interpreters as ci
+            self.jobs, self.results, self.large, self.stop = (ci.create_queue() for _ in range(4))
+            self.large.put(1)
+            # rescue() can be reading a whole file while workers scan the next batch.
+            _pool_init(*self.init, Token(self.large))
+            env, argv, path = json.dumps(dict(os.environ)), json.dumps(sys.argv), json.dumps([os.path.dirname(os.path.abspath(__file__)), *sys.path])
+            for _ in range(self.n):
+                it = ci.create(); self.interps.append(it)
+                it.prepare_main(argv=argv, path=path, env=env, init=pickle.dumps(self.init), jobs=self.jobs, results=self.results, large=self.large, stop=self.stop)
+                it.exec(WORKER)   # one at a time: the environment is the process's
+            self.threads = [threading.Thread(target=self.serve, args=(it,)) for it in self.interps]
+            for t in self.threads: t.start()
+            self.collector = threading.Thread(target=self.collect); self.collector.start()
+        except Exception as e:
+            self.close()
+            self.ended = True
+            print(f'[RED] split workers did not start ({type(e).__name__}: {e}): one interpreter only', flush=True)
+
+    def serve(self, it):
+        try: it.exec('import shader_split; shader_split.serve(init, jobs, results, large, stop)')
+        except BaseException as e: print(f'[RED] a split worker ended: {type(e).__name__}: {e}'.rstrip(), flush=True)
+
+    def collect(self):
+        """The workers' results into their futures, and their lines printed, until every worker has ended; then None for what is left"""
+        if self.threads:
+            from concurrent.interpreters import QueueEmpty
+            while True:
+                alive = any(t.is_alive() for t in self.threads)   # (asked before the queue: what a worker put last is still taken)
+                try: kind, n, v = self.results.get_nowait()
+                except QueueEmpty:
+                    if not alive: break
+                    time.sleep(0.005); continue
+                if kind == 'at':
+                    if AT and time.monotonic() - PROGRESS[0] >= 2: print(f'progress: {AT[0]}/{AT[1]} {v}', flush=True); PROGRESS[0] = time.monotonic()
+                    continue
+                if v[2]: print(v[2], end='', flush=True)
+                f, jobs = self.waiting.pop(n)
+                if f.set_running_or_notify_cancel():
+                    f.set_result(v[:2] if kind == 'done' else self.nothing(jobs))
+                elif kind == 'done' and v[0] == 'f': discard_spill(v[1])
+        with self.lock:
+            for f, jobs in self.waiting.values():
+                if f.set_running_or_notify_cancel(): f.set_result(self.nothing(jobs))
+            self.waiting, self.ended = {}, True
+
+    @staticmethod
+    def nothing(jobs): return 'b', pickle.dumps([None] * jobs)
+
+    def submit(self, fn, todo):
+        assert fn is scan_batch_spilled
+        if not self.started and not self.ended: self.start()
+        f = cf.Future()
+        with self.lock:
+            if self.ended: f.set_result(self.nothing(len(todo))); return f
+            self.waiting[self.sent] = f, len(todo)
+        self.jobs.put((self.sent, pickle.dumps(todo))); self.sent += 1
+        return f
+
+    def close(self):
+        if not self.started: return
+        if self.threads: self.stop.put(1)
+        for t in self.threads + ([self.collector] if self.collector else []):
+            while t.is_alive(): t.join(0.1)
+        for it in self.interps:
+            try: it.close()
+            except Exception as e: print(f'[RED] split worker interpreter not closed: {type(e).__name__}: {e}', flush=True)
+        _pool_init(*self.init)
+        self.interps, self.threads, self.collector, self.started, self.ended = [], [], None, False, False
+
+def rescue(todo, results):
+    """A batch's results (unspill), with the jobs a worker interpreter could not do (None: Interpreters) scanned here"""
+    return [scan_file(job) if r is None else r for job, r in zip(todo, results)]
+
+PROGRESS = [0.0]   # when the last progress line was printed (time.monotonic)
+
+class Token:
+    """A lock shared by the worker interpreters: a queue that holds one item while it is free"""
+    def __init__(self, q): self.q = q
+    def acquire(self):
+        from concurrent.interpreters import QueueEmpty
+        while True:
+            try: self.q.get_nowait(); return
+            except QueueEmpty:
+                if STOPPED and STOPPED(): raise KeyboardInterrupt from None
+                time.sleep(0.01)
+    def release(self): self.q.put(1)
+
+def worker_lz4():
+    """python-lz4 for a worker interpreter, which cannot load its modules (they do not support sub-interpreters): lz4.block.decompress and LZ4BlockError, all the readers
+    use, through ctypes from the LZ4 its library holds. A failure to set it up ends the worker, and the parent scans what it would have (Interpreters)"""
+    import importlib.util, types
+    at = importlib.util.find_spec('lz4').submodule_search_locations[0]
+    decode = ctypes.CDLL(sorted(glob.glob(os.path.join(glob.escape(at), 'block', '_block.*')))[0]).LZ4_decompress_safe_usingDict
+    decode.restype, decode.argtypes = ctypes.c_int, (ctypes.c_char_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_char_p, ctypes.c_int)
+    class LZ4BlockError(Exception): pass
+    def decompress(source, uncompressed_size, dict=b''):
+        source, dict = bytes(source), bytes(dict)
+        if max(uncompressed_size, len(source), len(dict)) > 0x7fffffff: raise OverflowError('LZ4 block larger than INT_MAX')
+        if uncompressed_size < 0: raise ValueError('the size of an LZ4 block is needed')
+        out = ctypes.create_string_buffer(max(1, uncompressed_size))
+        n = decode(source, out, len(source), uncompressed_size, dict, len(dict))
+        if n < 0: raise LZ4BlockError(f'Decompression failed: corrupt input or insufficient space in destination buffer. Error code: {-n}')
+        return out.raw[:n] if n != len(out) else out.raw
+    lz4, block = types.ModuleType('lz4'), types.ModuleType('lz4.block')
+    block.decompress, block.LZ4BlockError, lz4.block = decompress, LZ4BlockError, block
+    sys.modules['lz4'], sys.modules['lz4.block'] = lz4, block
+
+class Lines(io.TextIOBase):
+    """A worker interpreter's stdout: its lines are kept for the batch's result, its progress inside a large file (InFile) goes to the parent at once"""
+    def __init__(self, results): self.results, self.text = results, []
+    def writable(self): return True
+    def write(self, t):
+        if t.startswith('progress: 0/0 '): self.results.put(('at', -1, t[14:].strip()))
+        elif t.strip() or self.text: self.text.append(t)
+        return len(t)
+
+def serve(init, jobs, results, large, stop):
+    """A worker interpreter's loop: batches from jobs, (number, a pickled list of jobs) → results ('done', number, (*scan_batch_spilled's value, the lines printed)) or
+    ('none', ...) for a batch that failed, until stop holds something. A file this interpreter could not read gives None, and its lines are dropped: the parent scans
+    it again and says what is wrong"""
+    global STOPPED, AT
+    from concurrent.interpreters import QueueEmpty
+    STOPPED, AT = (lambda: not stop.empty()), (0, 0)
+    _pool_init(*pickle.loads(init), Token(large))
+    worker_lz4()   # without it this worker ends: a reader that finds no lz4 can call its file one without shaders
+    out = sys.stdout = sys.stderr = Lines(results)
+    def scan(job):
+        if STOPPED(): raise KeyboardInterrupt
+        n = len(out.text)
+        try: r = scan_file(job)
+        except Exception: r = None   # (no memory, the archive decoder)
+        if r is None or isinstance(r[3], tuple) and r[3][:1] in (('unreadable',), ('generic',)): del out.text[n:]; return None
+        return r
+    try:
+        while not STOPPED():
+            try: n, todo = jobs.get_nowait()
+            except QueueEmpty: time.sleep(0.005); continue
+            out.text = []
+            try: result = 'done', n, (*scan_batch_spilled(pickle.loads(todo), scan), ''.join(out.text))
+            except Exception: result = 'none', n, ('', b'', '')   # (no memory, no room for a spilled result)
+            results.put(result)
+    except KeyboardInterrupt: pass   # the parent stopped: it raised its own
+    finally: close_paks()
+
+def split_workers(J):
+    """The worker interpreters of an Android split: J, fewer when memory is short (each holds the tools, the archive's index and the file in hand)"""
+    try:
+        with open('/proc/meminfo') as f: free = next(int(ln.split()[1]) >> 10 for ln in f if ln.startswith('MemAvailable'))
+    except (OSError, StopIteration, ValueError): return J
+    return max(1, min(J, (free - 1024) // 512))
+
 def pool(J, common, trees, zdicts):
-    """The scan's workers: J processes sharing one lock for the large files read whole (LARGE_LOCK), or this process when J is 1 (InProcess)"""
-    if J <= 1: return InProcess(_pool_init, (common, trees, zdicts))
+    """The scan's workers: J processes sharing one lock for the large files read whole (LARGE_LOCK), worker interpreters on Android, whose embedded Python has no
+    multiprocessing, or this process when J is 1 (InProcess)"""
+    if J > 1 and PREPARE_SCAN is None and (sys.platform == 'android' or os.environ.get('DM_SPLIT_INTERP') == '1'):
+        J = split_workers(J)
+        if J > 1: return Interpreters(J, common, trees, zdicts)
+        J = 1
+    if J <= 1 or sys.platform == 'android': return InProcess(_pool_init, (common, trees, zdicts))
     import multiprocessing
     return cf.ProcessPoolExecutor(J, initializer=_pool_init, initargs=(common, trees, zdicts, multiprocessing.Lock()))
 
@@ -5325,7 +5726,10 @@ def pooled(ex, jobs, total, start=0, chunk=1, cache=None, archive_sizes=None, af
     the stage's count). The count is of the jobs finished in any order: counted in order it would stall behind one slow archive range while the others finish.
     start is the index of the first job among all the split's jobs (the count's start and ScanCache's keys); batches the cache holds whole are not scanned again"""
     cache = cache or ScanCache(None)
-    batches = [(start + i, jobs[i:i + chunk]) for i in range(0, len(jobs), chunk)]
+    batches, ranged = [], lambda job: isinstance(job, tuple) and len(job) > 2
+    for i, job in enumerate(jobs):
+        if not batches or len(batches[-1][1]) == chunk or ranged(job) or ranged(batches[-1][1][-1]): batches.append((start + i, []))   # (a range of a large archive goes alone)
+        batches[-1][1].append(job)
     kept = {first: share_bytes(r) for first, b in batches if (r := cache.cached(first, len(b))) is not None}
     done, shown = start + sum(len(r) for r in kept.values()), 0.0
     todo = [(first, b) for first, b in batches if first not in kept]
@@ -5336,6 +5740,7 @@ def pooled(ex, jobs, total, start=0, chunk=1, cache=None, archive_sizes=None, af
         else: print(f'progress: {done}/{total}', flush=True)
     if jobs and (after_archives or kept and not archive): show(); shown = time.monotonic()
     global AT, _archive_progress
+    futures = {}   # those whose results are not taken yet
     try:
         if isinstance(ex, InProcess):
             for first, b in todo:
@@ -5349,14 +5754,19 @@ def pooled(ex, jobs, total, start=0, chunk=1, cache=None, archive_sizes=None, af
                     _archive_progress = None
                 if not archive and (done == start + len(jobs) or time.monotonic() - shown >= 0.5): show(); shown = time.monotonic()
         else:
-            futures = {ex.submit(scan_batch_spilled, b): first for first, b in todo}
-            pending = set(futures)
+            pending = set()
+            for first, b in todo:
+                x = ex.submit(scan_batch_spilled, b); futures[x] = first, b; pending.add(x)
+            AT = (done, total)
             while pending:   # a timed wait, not as_completed: the count is shown every half second even while one slow range is all that is left
                 finished, pending = cf.wait(pending, timeout=0.5, return_when=cf.FIRST_COMPLETED)
                 for f in finished:   # each result into the cache as it comes
-                    kept[futures[f]] = r = share_bytes(unspill(f.result())); cache.add(futures[f], r); done += len(r)
-                if not pending or time.monotonic() - shown >= 0.5: print(f'progress: {done}/{total}', flush=True); shown = time.monotonic()
+                    first, b = futures.pop(f)
+                    kept[first] = r = share_bytes(rescue(b, unspill(f.result()))); cache.add(first, r); done += len(r)
+                AT = (done, total)
+                if not pending or time.monotonic() - shown >= 0.5: print(f'progress: {done}/{total}', flush=True); shown = PROGRESS[0] = time.monotonic()
     finally:
+        discard_pending(futures)
         AT = _archive_progress = None
         cache.flush()   # also on an interrupt (KeyboardInterrupt): what finished is kept
     return [r for first, _ in batches for r in kept[first]]
@@ -5572,6 +5982,9 @@ def split(require_complete):
         files.extend((p, r) for p, r in root_files if p not in taken)
     zdicts = {k: v for r in romfs_v + dlc_v for k, v in zs_dicts(r).items()}   # Tears of the Kingdom's zstd dictionaries (zs_dicts)
     J = int(os.environ.get('J', '8'))
+    if J > 1 and sys.platform == 'android' and (_PROBE_DECODER or _OOZ or any(p.lower().endswith(('.pak', '.utoc', '.ucas')) for p, _ in files)):
+        # Unreal packages and the archives of the game's own decoder: one stream of the decoder, one mount and one count of bytes serve them all
+        print('split: one interpreter, for this game\'s archives', flush=True); J = 1
     rd = os.environ.get('DM_SPLIT_RESUME')   # the phone's split (PackService): kept results from a stopped run
     inputs = sys.argv[1:3] + sys.argv[8:] + dump_aoc + list(programs)   # RomFS, main, DLC and explicit captures. The jobs below also include main, which supplies Unity's common strings.
     mains = [(m, 'main') for m in main_v]
@@ -5804,7 +6217,7 @@ def scan_jobs(files, want=None, mains=(), nros=(), archive_sizes=None):
     big += mv_jobs + tt_jobs
     files = [(p, r) for p, r in files if p not in mvgls and p not in tts]
     if want is not None: big, files = [j for j in big if j[1] in want], [f for f in files if f[1] in want]
-    return big, files
+    return big, idrk_jobs(files)
 
 def split_tables(results, big, files, dumps, J, common, zdicts, cache, targeted=False, archive_sizes=None):
     """Scans the jobs (results: main's, which come first) → the split's outputs, the tables as text: {'keys', 'order', 'rows', 'map', 'facts', 'pairs', 'pso', 'files', 'npairs', 'bad', 'summary'}.
@@ -5815,7 +6228,7 @@ def split_tables(results, big, files, dumps, J, common, zdicts, cache, targeted=
         n = len(big) + len(files)
         has_archives = archive_sizes and any(archive_sizes.get(id(j), 0) for j in big)
         results += pooled(ex, big, n, cache=cache, archive_sizes=archive_sizes)
-        results += pooled(ex, files, n, len(big), chunk=16, cache=cache, after_archives=has_archives)
+        results += pooled(ex, files, n, len(big), chunk=8 if isinstance(ex, Interpreters) else 16, cache=cache, after_archives=has_archives)
     stage('sorting the shaders found')
     trees, defer = {}, []
     for rel, uniq, pr, extra in results:
@@ -5827,8 +6240,8 @@ def split_tables(results, big, files, dumps, J, common, zdicts, cache, targeted=
         # a hash no bundle supplied takes the layout unityfs.py has for it (KNOWN_TREES); only here, so files a bundle lends a tree to keep their place in the tables (Ace Attorney's built-ins)
         import unityfs
         for k in unityfs.KNOWN_TREES: trees.setdefault(k, unityfs.known_tree(*k))
-        byrel = {r: p for p, r in files}
-        with pool(J, common, trees, zdicts) as ex: again = ([scan_file((byrel[r], r)) for r in defer] if isinstance(ex, InProcess) else   # workers' large results through a file (scan_batch_spilled)
+        byrel = {r: p for p, r, *_ in files}
+        with pool(1 if sys.platform == 'android' else J, common, trees, zdicts) as ex: again = ([scan_file((byrel[r], r)) for r in defer] if isinstance(ex, InProcess) else   # workers' large results through a file (scan_batch_spilled)
                      [x for v in ex.map(scan_batch_spilled, [[(byrel[r], r)] for r in defer]) for x in unspill(v)])
         for rel, uniq, pr, extra in again:
             if extra == 'defer' and targeted: raise Fallback(f'found Unity serialized files without type trees ({rel}), whose trees may come from files it left out')

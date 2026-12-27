@@ -39,6 +39,7 @@
     X(DM_LSFG_NPU,                0, restart, present, "", 0, "1 requests Hexagon motion estimation for LSFG performance mode (default 0)") \
     X(DM_LSFG_NPU_ASYNC,          0, restart, present, "", 0, "1 overlaps Hexagon motion with game work and skips late generated frames (default 0)") \
     X(DM_LSFG_NPU_SHARED,         0, restart, present, "", 0, "1 requests direct DMA-BUF transfers for asynchronous Hexagon motion (default 0)") \
+    X(DM_LSFG_STEADY,            0, live, present, "", 0, "1: frame generation shows its images on one timeline of the panel's refreshes (vka_fgpace.h)") \
     X(DM_LSFG_PACE_GAME,         1, live, present, "", 0, "0: frame generation paces by the present thread's clock and chains each game frame's first image on the one before (as before upstream #604)") \
     X(DM_LSFG_PCACHE,            1, restart, present, "", 0, "0: frame generation keeps no pipeline cache file (<DM_TEMP or HOME>/lsfg-<driver>.vkpc, its own beside the...") \
     X(DM_LSFG_QUALITY,           VKS_AT_USE, live, present, "", 0, "1 / 0: frame generation's quality shader set (lsfg-vk's v3.1: twice the channels in its motion passes: about...") \
@@ -60,6 +61,7 @@
     X(DM_NVN_CAPTURE_DRY,        VKS_AT_USE, env, host, "", 0, "1: a capture that records the frame's commands and memory but submits nothing of the frame to the GPU (no...") \
     X(DM_NVN_GPU_TS,             VKS_AT_USE, env, sync, "", 0, "segment or submission: : what timestamp reports record (GPU start / end of the segment holding each report,...") \
     X(DM_NVN_SHDUMP,             VKS_AT_USE, env, shader, "", 0, "=<dir>: saves programs missing from the shader map as <key>.ctl (control section) and <key>.code, to find the...") \
+    X(DM_OOT_CUBE_EVERY,         1, live, draw, "", 0, "<n>: Ocarina of Time draws each face of its reflection cube again only every n-th turn (1: every turn)") \
     X(DM_STEADY_LEGACY,          0, restart, host, "", 0, "1 uses awake seconds since boot for standard steady points and snapshots") \
     X(DM_TEMP,                   VKS_AT_USE, env, host, "", 0, "Temporary storage folder (default $DM_ROOT/run/platform/temp); stand-in system data goes in...") \
     X(DM_VK_ADPF,                VKS_AT_USE, restart, perf, "", 0, "0: no ADPF performance hint session (APerformanceHint, vka_perf.c): the replay reports no work durations to...") \
@@ -94,10 +96,12 @@
     X(DM_VK_CHUNK_PASS,          600, live, sync, "", 0, "=<n>: a part is also ended and submitted inside an open pass after n draws, when the pass can be split there...") \
     X(DM_VK_CLASSIC_RP,          VKS_AT_USE, restart, draw, "", 0, "1: the game's passes as VkRenderPasses begun with imageless framebuffers instead of dynamic rendering,...") \
     X(DM_VK_COALESCE_PCT,        40, live, mem, "", 0, "=<percent>: the share of vm.max_map_count the process's memory maps must reach before the Vulkan replay joins...") \
+    X(DM_VK_COLOR_ALIAS,         1, live, draw, "", 0, "0: one view at several colour slots is bound at all of them again; 1: only the slot the draw writes keeps it") \
     X(DM_VK_COPY_FMT,            1, live, tex, "", 0, "Use the texture formats for copies and convert between linear and sRGB colour") \
     X(DM_VK_CRASH_TRACE,         0, restart, sync, "", 0, "1: tracks GPU completion of guest render passes and compute dispatches. On a hang, reports the last observed...") \
     X(DM_VK_CRUMBS,              VKS_AT_USE, restart, sync, "", 0, "=<level>: GPU breadcrumbs: the GPU writes a number into host memory at each part's start and end of a...") \
     X(DM_VK_CS_ASYNC,            1, live, pso, "", 0, "0: the frame waits for a compute pipeline a dispatch needs; 1 a compute pipeline the map lacks is made on the...") \
+    X(DM_VK_CS_RETRY,            1, restart, pso, "", 0, "0: a compute pipeline the driver refuses is given up at once; 1 it is tried again without the optimizer, then as the adapted module...") \
     X(DM_VK_CS_SHARED_OVER,      0, live, shader, "", 0, "1: makes compute programs whose shared memory exceeds the device's maxComputeSharedMemorySize anyway (by...") \
     X(DM_VK_CS_WAIT_MS,          150, live, pso, "", 0, "=<ms>: how long a dispatch waits for a compute pipeline that neither the map nor the pipeline cache has...") \
     X(DM_VK_DEAD_DRAWS,          1, live, draw, "", 0, "0: draws that change nothing (no colour, depth, stencil or memory write, no query counting) are drawn all the same...") \
@@ -159,14 +163,18 @@
     X(DM_VK_FRAME_RATE,          1, live, present, "", 0, "0: the window is not given the game's frame rate (ANativeWindow_setFrameRate, held by DM_VK_FRAME_RATE_HOLD);...") \
     X(DM_VK_FRAME_RATE_HOLD,     5000, live, present, "", 0, "=<ms>: the window's frame rate is the highest the game used in that time: up at once, down only after the...") \
     X(DM_VK_FSR,                 0, live, present, "", 0, "1: the picture is scaled up to the window with AMD FidelityFX Super Resolution 1 (EASU, then RCAS sharpening;...") \
+    X(DM_VK_FSR3_DISOCC,         -1.f / 3, live, present, "", 0, "=<-1..1>: FSR 3.1's smallest accumulation where something was uncovered: higher is steadier on swaying plants, with more ghosting") \
+    X(DM_VK_FSR3_DRS,            1, live, present, "", 0, "0: FSR 3.1 makes its images again and drops its history at every change of the scene's size, as before") \
     X(DM_VK_FSR3_JX,             1, live, present, "", 0, "=<factor>: multiplies the game's jitter x before FSR 3.1 (sign checks); DM_VK_FSR3_JY, DM_VK_FSR3_MX,...") \
     X(DM_VK_FSR3_JY,             1, live, present, "", 0, "see DM_VK_FSR3_JX") \
     X(DM_VK_FSR3_MX,             1, live, present, "", 0, "see DM_VK_FSR3_JX") \
     X(DM_VK_FSR3_MY,             1, live, present, "", 0, "see DM_VK_FSR3_JX") \
     X(DM_VK_FSR3_OUT_H,          0, live, present, "", 0, "see DM_VK_FSR3_OUT_W") \
     X(DM_VK_FSR3_OUT_W,          0, live, present, "", 0, "=<pixels>: FSR 3.1 upscales to this width (with DM_VK_FSR3_OUT_H) and a linear blit takes that to the game's...") \
+    X(DM_VK_FSR3_PREEXP,         1, live, present, "", 0, "0: FSR 3.1 ignores that the game's pre-exposure changed since the last frame, as before") \
     X(DM_VK_FSR3_RESET,          0, live, present, "", 0, "1: FSR 3.1 drops its history every frame (no accumulation)") \
     X(DM_VK_FSR3_SHARP,          0.5, live, present, "", 0, "=<0-1>: FSR 3.1's sharpening (RCAS): 1 the most, 0 off; the launcher's Sharpness slider sets it (its step /...") \
+    X(DM_VK_FSR3_VELOCITY,       1, live, present, "", 0, "=<0-1>: how much motion takes from FSR 3.1's history: 0 is steadier on bright pixels, 1 is FSR's default") \
     X(DM_VK_FSR3_WAVE,           V.driver_id == VK_DRIVER_ID_MESA_TURNIP, restart, present, "", 0, "=0|1: FSR 3.1's luma and shading pyramids reduce with quad shuffles (1, where compute reports them) or with...") \
     X(DM_VK_FSR_SHARP,           0.25, live, present, "", 0, "=<stops>: DM_VK_FSR's RCAS sharpening in stops: 0 is the strongest, each stop halves it (AMD's scale,...") \
     X(DM_VK_GATE_EVENT,          VKS_AT_USE, restart, sync, "", 0, "0: a gate (a GPU wait for an event the CPU sets, DM_VK_EVENT_GATE) has no host event: the gated work waits...") \
@@ -215,6 +223,17 @@
     X(DM_VK_GS_LINK,             1, live, shader, "", 0, "0: a geometry shader is not given outputs for the pixel shader's inputs it does not write (vka_spv_gs_link):...") \
     X(DM_VK_GS_SPV,              VKS_AT_USE, env, host, "", 0, "(read outside vk_android) =<file>: a geometry shader SPIR-V module t_android_spvpatch runs the memory write claim rewrite on and checks") \
     X(DM_VK_GUEST_FPCR,          VKS_AT_USE, restart, dev, "", 0, "1: the replay's threads and the driver's compiles (device creation, shader modules, pipelines) keep the FPCR...") \
+    X(DM_VK_GUEST_ALIGN_UPLOADS,   VKS_AT_USE, restart, dev, "", 0, "1: a Vulkan game's buffer-to-image copies with an unaligned buffer offset go through an aligned place of the host's; unset: the profile's guest_vk align_uploads") \
+    X(DM_VK_GUEST_CAPTURE,         VKS_AT_USE, env, dev, "", 0, "=<folder>: keeps the SPIR-V modules a Vulkan game makes as <hash>.spv") \
+    X(DM_VK_GUEST_CB_RECLAIM,      VKS_AT_USE, restart, dev, "", 0, "1: freed or reset command buffers give the aligned upload space back; unset: on with the aligned uploads") \
+    X(DM_VK_GUEST_HIGH_RATE,       VKS_AT_USE, restart, dev, "", 0, "1: a frame limit above 60 paces a Vulkan game's swapchain; unset: the profile's guest_vk high_rate") \
+    X(DM_VK_GUEST_KEEP,            1, live, dev, "", 0, "0: a Vulkan game's DONT_CARE loads and stores are left to the driver") \
+    X(DM_VK_GUEST_LOG,             0, live, dev, "", 0, "1: logs the objects a game that renders with Vulkan makes") \
+    X(DM_VK_GUEST_MAILBOX,         VKS_AT_USE, restart, dev, "", 0, "1: the surface of a Vulkan game lists MAILBOX beside FIFO; unset: the profile's guest_vk mailbox") \
+    X(DM_VK_GUEST_PCACHE,          VKS_AT_USE, restart, dev, "", 0, "1: a Vulkan game's pipelines made without a cache go through one of the host's; unset: the profile's guest_vk pcache") \
+    X(DM_VK_GUEST_PDEDUP,          VKS_AT_USE, restart, dev, "", 0, "1: a graphics pipeline equal to one made before is given back; unset: the profile's guest_vk pdedup") \
+    X(DM_VK_GUEST_RESOLVE,         VKS_AT_USE, restart, dev, "", 0, "1: a Vulkan game's multisampled attachments are resolved again after the pass; unset: the profile's guest_vk resolve_again") \
+    X(DM_VK_GUEST_SPLIT,           1, live, dev, "", 0, "0: a Vulkan game's transfer commands inside a render pass stay there") \
     X(DM_VK_GW_HOSTWRITE,        0, live, tex, "", 1, "=<mode>: what a CPU write into a GPU-written image does (experiment)") \
     X(DM_VK_GW_HOSTWRITE_LOG,    64, live, tex, "", 1, "=<n> (default 64): with DM_VK_GW_HOSTWRITE, the most lines") \
     X(DM_VK_GW_SORT_KEEP,        1, live, tex, "", 0, "0: the live images are sorted by storage address again at every submission start with a done GPU write into...") \
@@ -367,14 +386,18 @@
     X(DM_VK_GMEM_PLACE_ALL,     1, restart, mem, "", 0, "0: pools stay placed lazily when shaders read raw global memory (1: every pool is placed once one does, so pointers the game keeps reach them)") \
     X(DM_VK_SPARSE_GW,          1, restart, tex, "", 0, "0: the GPU's landed writes into memory behind sparse pools do not mark their textures for re-upload") \
     X(DM_VK_BARY_FLATTEN,       1, restart, shader, "", 0, "0: pixel shaders that read per-vertex inputs run as built on a device without fragment shader barycentrics") \
-    X(DM_VK_DEPTH_EQ_RELAX,      1, live, draw, "", 0, "0: depth EQUAL tests as the game asks (1: drawn as LEQUAL / GEQUAL in the direction of the last depth write into that depth image, reversed Z when none seen; 2: always LEQUAL; 3: always GEQUAL)") \
+    X(DM_VK_DEPTH_EQ_RELAX,      0, live, draw, "", 0, "0: depth EQUAL tests as the game asks (1, the default of the RE Engine's profiles: drawn as LEQUAL / GEQUAL in the direction of the last depth write into that depth image, reversed Z when none seen; 2: always LEQUAL; 3: always GEQUAL)") \
     X(DM_VK_VWIN_TYPE,           0, restart, mem, "", 0, "1: NVN physical pools in the memory type sparse buffers take (virtual pool windows bind them: buffers across two physical pools reach the GPU, its writes kept); 0: guest memory type") \
+    X(DM_VK_VW_PHASE,            1, restart, mem, "", 0, "0: a buffer window over a virtual pool whose pieces are off the 64 KiB granule stays cut at its first run (1: its sparse buffer starts...") \
+    X(DM_VK_VSPLIT,              1, live, pool, "", 1, "0: a range over several pieces of a virtual pool is bound as if it followed on from its first piece, as before (a diagnostic)") \
     X(DM_VK_PLACE_PART_MB,       VKS_AT_USE, restart, mem, "", 0, "=<MB>: memory pools of at least this size are placed by parts of DM_VK_PLACE_GRANULE_MB instead of whole...") \
     X(DM_VK_PLACE_SHADER_POOLS,  VKS_AT_USE, restart, host, "", 0, "(read outside vk_android) 1: NVN SHADER_CODE memory pools are placed for their address and buffer objects over them again, as before;...") \
     X(DM_VK_POOL_EAGER,          0, live, pool, "", 0, "1: before taking the texture pool readbacks that are done, the recording thread waits (at most the hang time)...") \
     X(DM_VK_POOL_FB,             1, restart, pool, "", 0, "0: the GPU no longer reports the texture IDs shaders read through the texture pool: every module made gets...") \
     X(DM_VK_POOL_FB_EARLY,       1, live, pool, "", 0, "0: no pixel module that reports its pool reads gets EarlyFragmentTests; its depth and stencil tests then run...") \
-    X(DM_VK_POOL_HANDLES,        1, live, pool, "", 0, "0: compute dispatches with a pool no longer make the images named by the handles in their uniform buffers before they run (default 1)") \
+    X(DM_VK_IMG_POOL_TEX,        1, live, pool, "", 0, "1: a shader that picks its images at run time also writes the ones the game registered as textures; 0: those writes are lost") \
+    X(DM_VK_POOL_HANDLES,        1, live, pool, "", 0, "0: draws and dispatches that read the texture pool no longer make the images their handles name before they run (default 1)") \
+    X(DM_VK_POOL_RETYPE,         1, live, pool, "", 0, "0: a compute shader's textures and images picked at run time keep their float type over an integer texture (1: retyped as that integer class)") \
     X(DM_VK_POOL_HANDLES_LOG,    0, live, pool, "", 1, "=<lines>: with DM_VK_BIND_LOG, every handle of the logged dispatches: its texture and the slot image") \
     X(DM_VK_POOL_REL_REWRITE,    1, live, pool, "", 0, "0: a released pool-named image does not get its pool slots rewritten (default 1)") \
     X(DM_VK_POOL_REWRITE,        0, live, pool, "", 1, "=<n>: rewrites the texture pool tables (a change re-runs it)") \
@@ -489,6 +512,7 @@
     X(DM_VK_SKIP_NDVE,           1, live, shader, "", 0, "0: runs the NDVE compute shaders the Vulkan replay skips by default (vka_is_ndve_key, vka_draw.c, vka_pso.c)") \
     X(DM_VK_SKIP_WARN,           VKS_AT_USE, restart, sync, "", 0, "=<percent>: the skipped-work warning. When the replay skips more than that share of the draws and dispatches...") \
     X(DM_VK_SPARSE_DENSE_MB,     128.0, live, tex, "", 0, "=<MiB>: a sampled sparse-pool texture with no sparse residency image (its format has none, as no...") \
+    X(DM_VK_SPARSE_GPU_FOLLOW,   1, live, tex, "", 0, "1: a GPU-written sparse texture gains the levels the game maps later and keeps the GPU's texels (0: not refreshed; 2: its storage goes over them)") \
     X(DM_VK_SPARSE_LEVELS,       VKS_AT_USE, env, tex, "", 0, "=0: makes every sampled texture of a sparse pool an image at its full size, as before, instead of an image of...") \
     X(DM_VK_SPARSE_RES,          VKS_AT_USE, env, tex, "", 0, "=0: makes large sampled textures of sparse pools dense images again instead of sparse residency images bound...") \
     X(DM_VK_SPARSE_RES_MB,       32.0, live, tex, "", 0, "=<MiB>: the size from which a sampled sparse-pool texture's image (from its base level) is a sparse residency...") \
@@ -507,6 +531,8 @@
     X(DM_VK_SYNCLOG,             0, live, sync, "64", 0, "=<n>: logs the game's next n waits together with each submission's recording and queueing times and timestamp...") \
     X(DM_VK_TAKEOVER_LOG,        64, live, tex, "64", 1, "=<n> (default 64, so on in play): lines for each texture that takes over a GPU-drawn image") \
     X(DM_VK_TBUF,                1, restart, tex, "", 0, "0: binds no buffer texture (as before 2026-11-13: texel buffers and buffer textures read as images are null,...") \
+    X(DM_VK_TBUF_IMAGES,         4096, live, tex, "", 0, "=<n>: the most images of buffer textures kept, 1 to 4096 (256 before); none read in the current frame goes") \
+    X(DM_VK_TBUF_IMAGES_MB,      VKS_AT_USE, live, tex, "", 0, "=<MiB>: the most memory the images of buffer textures hold (256, 128 with RAM saver, 64 with Strong); the ones read in this frame or the one before stay over it") \
     X(DM_VK_TBUF_RECOPY,         0, live, tex, "", 0, "1: every dispatch copies the buffer textures it reads as images again from guest memory, to tell a copy that...") \
     X(DM_VK_TESS,                1, live, draw, "", 0, "0: skips patch draws; 1: draws patches with the recorded size and both tessellation stages") \
     X(DM_VK_TESS_MODES,          1, live, draw, "", 0, "0: a patch draw of a Switch 2 game keeps its evaluation module's own domain, spacing and winding (triangles); 1: the program's") \
@@ -537,6 +563,7 @@
     X(DM_VK_TF_INDEXED,          1, restart, draw, "", 0, "Capture direct indexed point, line and triangle lists under rasterizer discard") \
     X(DM_VK_TL_HOST,             VKS_AT_USE, restart, dev, "", 0, "1 / 0: submissions get fences and the host signals their timeline values instead of the GPU (on for drivers...") \
     X(DM_VK_TL_POLL,             0, live, sync, "", 0, "1: the host's waits for the replay timeline (completion thread, present) read the counter every 0.25 ms...") \
+    X(DM_VK_TS_GAIN,           100, live, sync, "", 0, "=<percent>: scales the GPU time between two timestamp reports as the game reads it (its dynamic resolution lowers the scene earlier above 100)") \
     X(DM_VK_TSCAL,               0, live, sync, "16", 0, "=<n>: for the next n submissions, one gpu clock: line with the host's times beside the GPU's own (vka_exec.c...") \
     X(DM_VK_TS_LOG,              0, restart, sync, "", 0, "=<n>: logs the first n submissions that carry timestamp reports (ts log lines): the completion time, how many...") \
     X(DM_VK_TS_TICK,             1, live, sync, "", 0, "0: keeps the driver's timestampPeriod. By default the five-window estimate in vka_tstick.h replaces the...") \

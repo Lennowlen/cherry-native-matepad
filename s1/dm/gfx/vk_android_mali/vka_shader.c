@@ -431,6 +431,21 @@ static int one_lane_forced(uint64_t key) {
         for (int i = 0; i < (int)DM_GAME_NSUBGROUP_ONE_LANE; i++) if (prof[i] == key) return 1;   // PEANUTS: a runtime count with the generic host
     return 0;
 }
+// Shaders whose warp shuffles add up the lanes' values (a workaround, by shader key; found by MaliPeanutGPT, issue 40): as one invocation each step of the reduction read the lane's own
+// value again and doubled it (The Witcher 3 of the Switch 1: the average brightness behind the exposure came out many times too large, a blown-out picture). There the lanes that do not
+// exist must add 0. That is wrong for a reduction by minimum or by AND, so it is a list and not the rule.
+// DM_VK_ONE_LANE_ZERO (restart; read once): 0 = none; <key>[,<key>...] = those keys as well as the list
+static uint64_t g_zero_keys[18] = {0xc03b77306aeca1c0ull, 0x076096d3922a0206ull}; static int g_nzero = 2;
+static void one_lane_zero_env(void) {
+    const char *q = getenv("DM_VK_ONE_LANE_ZERO");
+    if (q && !strcmp(q, "0")) { g_nzero = 0; return; }
+    while (q && *q && g_nzero < 18) { char *e; uint64_t v = strtoull(q, &e, 16); if (e == q) break; if (v > 1) g_zero_keys[g_nzero++] = v; q = *e ? e + 1 : e; }
+}
+static int one_lane_zero(uint64_t key) {
+    static pthread_once_t once = PTHREAD_ONCE_INIT; pthread_once(&once, one_lane_zero_env);
+    for (int i = 0; i < g_nzero; i++) if (g_zero_keys[i] == key) return 1;
+    return 0;
+}
 static void single_lane(uint64_t key, int stage, uint32_t **w, size_t *nb) {
     if (!runs_one_lane(key, stage)) return;   // sg_plan, or the profile's subgroup_one_lane
     int forced = one_lane_forced(key);
@@ -441,7 +456,8 @@ static void single_lane(uint64_t key, int stage, uint32_t **w, size_t *nb) {
     // A task or mesh workgroup uses its subgroup operations across the workgroup (output counts, compaction): one-lane subgroups give it wrong results. The Adreno 840's
     // driver has them in both stages at its fixed 64 (subgroupSupportedStages 0xf0), so this is a device the library was not made for
     if (stage >= DMSH_VK_STAGE_TS) { static _Atomic int n; if (atomic_fetch_add(&n, 1) < 8) VRED("%s shader %016llx: its subgroup operations run as one lane (the device's subgroups in this stage do not fit the library): its output is likely wrong", stage == DMSH_VK_STAGE_TS ? "task" : "mesh", (unsigned long long)key); }
-    size_t on = 0; int ch = 0; char e[256] = ""; uint32_t *o = vka_spv_subgroup_single(*w, *nb / 4, &on, &ch, e, sizeof e);
+    size_t on = 0; int ch = 0; char e[256] = ""; int zero = one_lane_zero(key); uint32_t *o = (zero ? vka_spv_subgroup_single_zero : vka_spv_subgroup_single)(*w, *nb / 4, &on, &ch, e, sizeof e);
+    if (o && zero) VLOG("shader %016llx: a shuffle from another lane reads 0 (DM_VK_ONE_LANE_ZERO)", (unsigned long long)key);
     if (!o) { if (e[0]) { static _Atomic int n; if (atomic_fetch_add(&n, 1) < 8) VRED("shader %016llx: subgroup operations in a stage without them not rewritten: %s", (unsigned long long)key, e); } return; }
     static _Atomic int n; if (atomic_fetch_add(&n, 1) < 8) VLOG("shader %016llx: subgroup operations rewritten as one-invocation subgroups (%s)", (unsigned long long)key,
                                                             forced ? "profile subgroup_one_lane / DM_VK_ONE_LANE" : stage == DMSH_VK_STAGE_GS && V.driver_id == VK_DRIVER_ID_MESA_TURNIP ? "Turnip's geometry stage (DM_VK_SUBGROUP_GS)" : V.subgroup_stages & g_stage_bit[stage] ? "the device's subgroup size in this stage is not the library's and cannot be pinned" : "the device has none in this stage");
@@ -645,10 +661,87 @@ static const csimg_ent *csimg_of(const vka_shlib *L, const dmsh_vk_entry *e) {
     tl = copy; return &tl;
 }
 // PEANUTS end
+// PEANUTS(mali-port HL): Mali-only workaround for Mali-G925 r49p1 wrapping OpImageTexelPointer coordinates on Buffer
+// images mod 65536 (DM_VK_MALI_TBUF_ATOMIC_SSBO, default 1 on VK_DRIVER_ID_ARM_PROPRIETARY, always off on other drivers).
+typedef struct { const dmsh_vk_entry *e; dmsh_vk_bind *b; uint64_t rmask; } tas_ent;
+static tas_ent *g_tas; static size_t g_ntas, g_tascap; static pthread_mutex_t g_tasmu = PTHREAD_MUTEX_INITIALIZER;
+static _Atomic uint64_t g_tas_on, g_tas_refused;
+static int tbuf_atomic_ssbo_enabled(void) {
+    static int env = -1;
+    if (!V.drv.is_arm_prop) return 0;   // (not a Maleoon, which has ARM's driver ID)
+    if (env < 0) { const char *q = getenv("DM_VK_MALI_TBUF_ATOMIC_SSBO"); env = !(q && q[0] == '0'); }
+    return env;
+}
+static const tas_ent *tbuf_atomic_ssbo_of(const vka_shlib *L, const dmsh_vk_entry *e) {
+    if (!e || !tbuf_atomic_ssbo_enabled()) return NULL;
+    static _Thread_local tas_ent tl;
+    pthread_mutex_lock(&g_tasmu);
+    for (size_t i = 0; i < g_ntas; i++) if (g_tas[i].e == e) {
+        const tas_ent *r = NULL;
+        if (g_tas[i].b) { tl = g_tas[i]; r = &tl; }
+        pthread_mutex_unlock(&g_tasmu);
+        return r;
+    }
+    pthread_mutex_unlock(&g_tasmu);
+    const dmsh_vk_bind *base_b = vka_shlib_binds(L, e);
+    uint64_t cmask = 0;
+    for (unsigned i = 0; i < e->bind_count; i++) {
+        if (base_b[i].set == DMSH_VK_SET_DRAW && base_b[i].desc == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER &&
+            base_b[i].binding < 64 && base_b[i].count <= 1)
+            cmask |= 1ull << base_b[i].binding;
+    }
+    if (!cmask) return NULL;
+    tas_ent n = {.e = e};
+    uint64_t rmask = 0; int first = 1, ok = 1; char err[200] = "";
+    for (int v = 0; ok && v <= DMSH_VK_MOD_SHUFFLE_LDS; v++) {
+        const dmsh_vk_module *m = vka_shlib_module(L, e, v); if (!m) continue;
+        size_t nb = 0, on = 0; uint64_t vm = 0; char e2[96];
+        uint32_t *w = vka_shlib_spirv(L, m, &nb, e2, sizeof e2);
+        uint32_t *o = w ? vka_spv_tbuf_atomic_ssbo(w, nb / 4, DMSH_VK_SET_DRAW, cmask, &on, &vm, err, sizeof err) : NULL;
+        free(w); free(o);
+        if (err[0]) { ok = 0; break; }
+        if (first) { rmask = vm; first = 0; }
+        else if (vm != rmask) { ok = 0; break; }
+    }
+    if (ok && rmask) {
+        n.b = malloc((e->bind_count ? e->bind_count : 1) * sizeof *n.b);
+        if (n.b) {
+            memcpy(n.b, base_b, e->bind_count * sizeof *base_b);
+            for (unsigned i = 0; i < e->bind_count; i++)
+                if (n.b[i].set == DMSH_VK_SET_DRAW && n.b[i].desc == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER &&
+                    n.b[i].binding < 64 && ((rmask >> n.b[i].binding) & 1ull))
+                    n.b[i].desc = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            n.rmask = rmask;
+        }
+    } else if (err[0] && atomic_fetch_add(&g_tas_refused, 1) < 8) {
+        VRED("shader %016llx: atomic R32ui texel buffer not rewritten to SSBO: %s", (unsigned long long)e->key, err);
+    }
+    pthread_mutex_lock(&g_tasmu);
+    size_t at = g_ntas; for (size_t i = 0; i < g_ntas; i++) if (g_tas[i].e == e) at = i;
+    if (at == g_ntas) {
+        if (g_ntas == g_tascap) { size_t c = g_tascap ? 2 * g_tascap : 64; tas_ent *p = realloc(g_tas, c * sizeof *p); if (p) { g_tas = p; g_tascap = c; } }
+        if (g_ntas < g_tascap) {
+            g_tas[g_ntas++] = n;
+            if (n.b) {
+                uint64_t k = atomic_fetch_add(&g_tas_on, 1) + 1;
+                if (k <= 8 || !(k & (k - 1)))
+                    VLOG("tbuf atomic SSBO (Mali): shader %016llx rewritten binding mask %#llx to StorageBuffer (%llu total; DM_VK_MALI_TBUF_ATOMIC_SSBO=0 off)",
+                         (unsigned long long)e->key, (unsigned long long)rmask, (unsigned long long)k);
+            }
+        } else { free(n.b); at = SIZE_MAX; }
+    } else free(n.b);
+    const tas_ent *r = at != SIZE_MAX && g_tas[at].b ? &g_tas[at] : NULL;
+    tas_ent copy; if (r) copy = *r;
+    pthread_mutex_unlock(&g_tasmu);
+    if (!r) return NULL;
+    tl = copy; return &tl;
+}
+// PEANUTS end
 // A library module's words. With the mesh draws drawn through compute (V.memu, vka_memu.c), a pixel shader of per-primitive inputs is only ever drawn behind the generated
 // vertex shader: every module of it is made from its words with those inputs flat (vka_memu_fs_flat), so the variants and retypes made from them are too
 static uint32_t *lib_words(const vka_shlib *L, const dmsh_vk_entry *e, const dmsh_vk_module *m, size_t *nb, char *err, size_t errn) {
     uint32_t *w = vka_shlib_spirv(L, m, nb, err, errn);
+    if (w && e && e->stage <= DMSH_VK_STAGE_GS && V.props.limits.maxCombinedClipAndCullDistances == 8) *nb = vka_spv_trim_cull(w, *nb / 4) * 4;   // eight clip distances and a spare cull distance: one over the limit
     if (w && !V.nu_sampled) *nb = vka_spv_drop_nonuniform(w, *nb / 4) * 4;   // the library's NonUniform marks on a device that cannot take them
     const tp_ent *tp = w ? tabpool_of(L, e) : NULL;   // PEANUTS: its arrays over tables of handles read through the pool (above)
     if (tp) { size_t on = 0; int s = 0; char e2[200]; uint32_t *o = vka_spv_table_pool(w, *nb / 4, tp->t, tp->nt, DMSH_VK_SET_POOL, DMSH_VK_POOL_TEX_BINDING, vka_bindless_tex_slots() - 1, &on, &s, e2, sizeof e2);
@@ -657,6 +750,9 @@ static uint32_t *lib_words(const vka_shlib *L, const dmsh_vk_entry *e, const dms
     if (ci) { size_t on = 0; int ns = 0; char e2[200]; vka_csimg_site s2[32];
               uint32_t *o = vka_spv_cs_img_ubo(w, *nb / 4, ci->ubo_binds, ci->ubo_regs, ci->n_ubo, ci->c0_bind, ci->ns_binds, ci->n_ns, ci->used_mask, s2, 32, &ns, &on, e2, sizeof e2);
               if (o) { free(w); w = o; *nb = on * 4; } }
+    const tas_ent *tas = w ? tbuf_atomic_ssbo_of(L, e) : NULL;   // PEANUTS(mali-port HL): atomic R32ui Buffer images -> StorageBuffer
+    if (tas) { size_t on = 0; uint64_t vm = 0; char e2[200]; uint32_t *o = vka_spv_tbuf_atomic_ssbo(w, *nb / 4, DMSH_VK_SET_DRAW, tas->rmask, &on, &vm, e2, sizeof e2);
+               if (o) { free(w); w = o; *nb = on * 4; } }
     if (w && V.memu && e && e->stage == DMSH_VK_STAGE_FS && (e->flags & DMSH_VK_F_MESH_PRIM)) {
         size_t on = 0; char e2[160]; uint32_t *o = vka_memu_fs_flat(w, *nb / 4, &on, e2, sizeof e2);
         if (o) { free(w); w = o; *nb = on * 4; }
@@ -1670,6 +1766,21 @@ vka_shader *vka_shader_make(const vka_shlib *L, uint64_t key) {
         why = refusal(L, e);
         { const tp_ent *tp = why ? NULL : tabpool_of(L, e); if (tp) s->b = tp->b; }   // PEANUTS: its arrays over tables of handles as their samplers (tabpool, above)
         { const csimg_ent *ci = why ? NULL : csimg_of(L, e); if (ci) { s->e = ci->e; s->b = ci->b; } }   // PEANUTS: compute UBO_PTR NOSLOT storage image arrays -> scalar IMG_UBO
+        {   // PEANUTS(mali-port HL): the atomic R32ui texel buffers as storage buffers, over whichever records the two rewrites above left
+            const tas_ent *tas = why ? NULL : tbuf_atomic_ssbo_of(L, e);
+            if (tas && s->e == e && s->b == vka_shlib_binds(L, e)) s->b = tas->b;
+            else if (tas) {
+                unsigned nb = s->e->bind_count; dmsh_vk_bind *mb = malloc((nb ? nb : 1) * sizeof *mb);
+                if (!mb) why = "out of memory";
+                else {
+                    memcpy(mb, s->b, nb * sizeof *mb);
+                    for (unsigned i = 0; i < nb; i++)
+                        if (mb[i].set == DMSH_VK_SET_DRAW && mb[i].desc == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER && mb[i].binding < 64 && ((tas->rmask >> mb[i].binding) & 1ull))
+                            mb[i].desc = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+                    s->b = mb;
+                }
+            }
+        }
         const dmsh_vk_module *m = why ? NULL : vka_shlib_module(L, e, DMSH_VK_MOD_BASE);
         if (!why && !m) why = "no base module";
         memset(s->fcomp, 0xf, sizeof s->fcomp);
@@ -1716,11 +1827,12 @@ int vka_shader_variant_key(uint64_t key) {
     pthread_mutex_lock(&g_mu); int ok = lib_load(); pthread_mutex_unlock(&g_mu);
     return ok && !vka_shlib_find(&g_lib, key) && vka_shlib_find(&g_lib, key ^ VKA_INST_KEY_XOR);
 }
+// A key the library lacks is not logged here: a list may name shaders that no draw of this game version uses, and a draw that misses one says so itself (vka_prog_shaders)
 vka_shader *vka_shader_by_key(uint64_t key) {
     pthread_mutex_lock(&g_mu); int ok = lib_load(); pthread_mutex_unlock(&g_mu);
     if (ok && V.memu && !vka_shlib_find(&g_lib, key)) { vka_shader *d = vka_memu_by_key(key); if (d) return d; }   // a task / mesh shader's compute or vertex form (the prewarm list's)
-    const vka_shlib *L = &g_lib; if (ok) lib_find(key, &L);   // PEANUTS: or a mod's library (lib_find)
-    return ok ? vka_shader_make(L, key) : NULL;   // PEANUTS: L
+    const vka_shlib *L;
+    return ok && lib_find(key, &L) ? vka_shader_make(L, key) : NULL;   // PEANUTS: L: the game's library or a mod's
 }
 // PEANUTS: the keys of the library's entries of one stage (DMSH_VK_STAGE_*), at most max of them in out, in key order: how many the library has (more than max: only
 // max written), -1 = no library. For the compute warm-up (vka_pso.c cw_main)

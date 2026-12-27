@@ -33,6 +33,9 @@ __attribute__((visibility("default"))) int nxhost_fps(float *out, int n);
 // resolution in % of the game's (0 = auto: 100 %), taken from the next frame. The status: 0 off, 1 generating, 2 on and not generating, -1 unavailable; buf gets the reason
 __attribute__((visibility("default"))) void nxhost_framegen_set(int on, int multiplier, int target_rate, int flow_pct);
 __attribute__((visibility("default"))) int nxhost_framegen_status(char *buf, int n);
+// The generator of the frames: the one running ("lsfg", "zerofg", "" for none), and the in-game panel's choice ("lsfg", "zerofg", "auto"), taken at the next game frame
+__attribute__((visibility("default"))) const char *nxhost_framegen_backend(void);
+__attribute__((visibility("default"))) void nxhost_framegen_backend_set(const char *name);
 __attribute__((visibility("default"))) int nxhost_framegen_enabled(void);   // PEANUTS: requested state, independent of rendering warm-up
 // Where the letterboxed picture sits in the window's free space, never scaled or cropped: x 0 = left, 1 = right; y 0 = top, 1 = bottom (as the user sees it); 0.5 = centred,
 // the default. Taken from the next present; values outside 0..1 are clamped

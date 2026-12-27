@@ -44,6 +44,7 @@ run: $(B)/t_oodle_stream $(B)/t_language $(B)/t_motion $(B)/t_heap_size $(B)/t_t
 	$(B)/t_oot_wide
 	$(B)/t_oot_shadow
 	$(B)/t_oot_foliage
+	$(B)/t_oot_turf
 	$(B)/t_dkb_wide
 	$(B)/t_mkw_wide
 	$(B)/t_mtf_glyph
@@ -130,6 +131,7 @@ run: $(B)/t_oodle_stream $(B)/t_language $(B)/t_motion $(B)/t_heap_size $(B)/t_t
 	$(B)/t_android_reskeep
 	$(B)/t_android_deaddraw
 	$(B)/t_memload
+	$(B)/t_android_sparsefollow
 	$(B)/t_android_lateblend
 	$(B)/t_android_libsahead
 	$(B)/t_android_cachefile
@@ -153,6 +155,7 @@ run: $(B)/t_oodle_stream $(B)/t_language $(B)/t_motion $(B)/t_heap_size $(B)/t_t
 	$(B)/t_android_subslot
 	$(B)/t_android_prepass
 	$(B)/t_android_tlsig
+	$(B)/t_android_tess
 	$(B)/t_android_gbar
 	$(B)/t_android_memu
 	$(B)/t_android_memu_occ
@@ -566,6 +569,10 @@ $(B)/t_android_input: t_android_input.c ../android/input_map.c ../android/input_
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_android_input.c
 # The Android Vulkan replay's shader library reader and binding walker (dm/gfx/vk_android/vka_shlib.c, vka_bind.c) with the vendored zstd decoder, the older ABIs it plays (vka_abi_compat.h) and the write log's formats (vka_gml.h); DM_VK_SHLIB=<dmsh_vk.lib> adds the real library
 VKA = ../../gfx/vk_android
+# The domain, spacing and winding of an NVN2 patch draw (vka_tess.h; vka_draw.c key_tess)
+$(B)/t_android_tess: t_android_tess.c $(VKA)/vka_tess.h | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_android_tess.c
+run: $(B)/t_android_tess
 $(B)/zstddeclib.o: ../../third_party/zstd/zstddeclib.c | $(B)
 	$(CLANG) -O2 -w -c -o $@ $<
 $(B)/t_android_shlib: t_android_shlib.c ../../gfx/nvn/nvn_push.h $(VKA)/vka_shlib.c $(VKA)/vka_shlib.h $(VKA)/vka_bind.c $(VKA)/vka_bind.h $(VKA)/vka_abi_compat.h $(VKA)/vka_gml.h $(VKA)/vka_mixed_binding.h ../../gfx/nvn/dmsh_abi_vk.h ../../gfx/nvn/dmsh_abi.h ../../gfx/nvn/dmsh_chain_vk.h $(B)/zstddeclib.o | $(B)
@@ -681,6 +688,9 @@ $(B)/t_android_reskeep: t_android_reskeep.c $(VKA)/vka_reskeep.h $(VKA)/vka_fbco
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_android_reskeep.c
 # Which draws may come late while their pipeline is made in the background: blended into every target, no depth, stencil or memory write, no mesh (vka_lateblend.h;
 # vka_pso.c late_draw, DM_VK_PSO_ASYNC_BLEND)
+run: $(B)/t_android_sparsefollow
+$(B)/t_android_sparsefollow: t_android_sparsefollow.c $(VKA)/vka_sparse_follow.h | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -fsanitize=address,undefined -I.. -o $@ t_android_sparsefollow.c
 run: $(B)/t_android_lateblend
 $(B)/t_android_lateblend: t_android_lateblend.c $(VKA)/vka_lateblend.h $(VKA)/vka_gkey.h | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_android_lateblend.c
@@ -801,7 +811,7 @@ $(B)/t_android_spvpatch: t_android_spvpatch.c $(VKA)/vka_spvpatch.c $(VKA)/vka_s
 COOP_DIR ?= ../../third_party/pokopia-coop
 COOP_TEST_SRC = $(addprefix $(COOP_DIR)/coop_,ldn.c vnet.c mpnet.c plat.c auth.c disc.c)
 COOP_TEST_LIBS = $(if $(filter Darwin,$(shell uname -s)),-ldns_sd,)
-$(B)/t_net_eventfd: t_net_eventfd.c ../hle_net.c ../hle_coop.h ../hle.h ../dm.h $(GAME_H) | $(B)
+$(B)/t_net_eventfd: t_net_eventfd.c ../hle_net.c ../hle_offline.c ../hle_online.h ../hle_coop.h ../hle.h ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_net_eventfd.c
 $(B)/t_net_coop: t_net_coop.c ../hle_net.c ../hle_offline.c ../hle_coop.c ../hle_coop.h ../hle.h ../dm.h $(GAME_H) $(COOP_TEST_SRC) | $(B)
 	$(CLANG) -O1 -g -Wall -Wno-unused-function -DNX_COOP_VENDOR=1 -I.. $(GINC) -I$(COOP_DIR) -o $@ t_net_coop.c $(COOP_TEST_SRC) $(COOP_TEST_LIBS)
@@ -849,6 +859,9 @@ $(B)/t_oot_wide: t_oot_wide.c ../android/oot_wide.c ../android/wide_shape.h ../h
 run: $(B)/t_oot_shadow
 $(B)/t_oot_shadow: t_oot_shadow.c ../android/oot_shadow.c ../hle.h ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -g -Wno-unused-function -I.. $(GINC) -o $@ t_oot_shadow.c -lm -pthread
+run: $(B)/t_oot_turf
+$(B)/t_oot_turf: t_oot_turf.c ../android/oot_turf.c ../hle.h ../dm.h $(GAME_H) | $(B)
+	$(CLANG) -O1 -g -Wno-unused-function -I.. $(GINC) -o $@ t_oot_turf.c -lm -pthread
 run: $(B)/t_oot_foliage
 $(B)/t_oot_foliage: t_oot_foliage.c ../android/oot_foliage.c ../hle.h ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -g -Wno-unused-function -I.. $(GINC) -o $@ t_oot_foliage.c -lm -pthread
@@ -878,3 +891,57 @@ companion: $(B)/t_companion
 	$(B)/t_companion
 $(B)/t_companion: t_companion.c ../companion.c ../companion.h ../companion_services.h ../companion_image.h $(wildcard ../../third_party/*/aw_companion.h) $(GAME_H) | $(B)
 	$(CLANG) -O1 -Wall -Werror -DCOMPANION_UNIT_TEST -I.. $(GINC) -I$(dir $(wildcard ../../third_party/*/aw_companion.h)) -o $@ $<
+
+.PHONY: run-t_android_color_alias
+run: run-t_android_color_alias
+run-t_android_color_alias: $(B)/t_android_color_alias
+	TMPDIR="$(abspath $(B))" $(B)/t_android_color_alias
+$(B)/t_android_color_alias: t_android_color_alias.c $(VKA)/vka_color_alias.h | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_android_color_alias.c
+.PHONY: run-t_android_uaspace
+run: run-t_android_uaspace
+run-t_android_uaspace: $(B)/t_android_uaspace
+	TMPDIR="$(abspath $(B))" $(B)/t_android_uaspace
+$(B)/t_android_uaspace: t_android_uaspace.c test_start_gate.h $(VKA)/vka_uaspace.h | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_android_uaspace.c -lpthread
+.PHONY: run-t_android_pdtab
+run: run-t_android_pdtab
+run-t_android_pdtab: $(B)/t_android_pdtab
+	TMPDIR="$(abspath $(B))" $(B)/t_android_pdtab
+$(B)/t_android_pdtab: t_android_pdtab.c test_start_gate.h $(VKA)/vka_pdtab.h | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_android_pdtab.c -lpthread
+# The Witcher 3: its graphics profiles (w3_profile.h) and the eye adaptation after a size change (w3_adapt.h)
+.PHONY: run-t_w3
+run: run-t_w3
+run-t_w3: $(B)/t_w3_profile $(B)/t_w3_adapt
+	$(B)/t_w3_profile && $(B)/t_w3_adapt
+$(B)/t_w3_profile: t_w3_profile.c ../w3_profile.h | $(B)
+	$(CLANG) -O1 -g -Wall -o $@ $<
+$(B)/t_w3_adapt: t_w3_adapt.c ../../gfx/nvn/w3_adapt.h | $(B)
+	$(CLANG) -O1 -g -Wall -o $@ $<
+.PHONY: run-t_mewg_clock
+run: run-t_mewg_clock
+run-t_mewg_clock: $(B)/t_mewg_clock
+	TMPDIR="$(abspath $(B))" $(B)/t_mewg_clock
+$(B)/t_mewg_clock: t_mewg_clock.c ../android/mewg_clock.c ../hle.h ../dm.h $(GAME_H) | $(B)
+	$(CLANG) -O1 -g -Wno-unused-function -I.. $(GINC) -o $@ t_mewg_clock.c -lm -pthread
+.PHONY: run-t_android_mewg_ram
+run: run-t_android_mewg_ram
+run-t_android_mewg_ram: $(B)/t_android_mewg_ram
+	TMPDIR="$(abspath $(B))" $(B)/t_android_mewg_ram
+$(B)/t_android_mewg_ram: t_android_mewg_ram.c ../android/mewg_ram.h $(VKA)/vka_fileback.h | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_android_mewg_ram.c -lpthread
+.PHONY: run-t_mewg_ram
+run: run-t_mewg_ram
+run-t_mewg_ram: $(B)/t_mewg_ram
+	TMPDIR="$(abspath $(B))" $(B)/t_mewg_ram
+$(B)/t_mewg_ram: t_mewg_ram.c stub_mewg_ram/hle.h stub_mewg_ram/dm.h ../android/mewg_ram.c ../android/mewg_ram.h $(VKA)/vka_fileback.h | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -Istub_mewg_ram -o $@ t_mewg_ram.c -lpthread
+
+# The frame generation backend choice (vka_fg_backend.h)
+run: $(B)/t_android_fgbackend
+$(B)/t_android_fgbackend: t_android_fgbackend.c ../../gfx/vk_android/vka_fg_backend.h | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_android_fgbackend.c
+.PHONY: android-fgbackend
+android-fgbackend: $(B)/t_android_fgbackend
+	$(B)/t_android_fgbackend

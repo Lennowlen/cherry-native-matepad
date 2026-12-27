@@ -34,3 +34,5 @@ shader_note	Devil May Cry 5 shaders
 
 # ---- Graphics ----
 depth_mode	zero
+# The RE Engine's prepass and material vertex shaders give depths a few ulps apart on mobile drivers: EQUAL drawn as LEQUAL / GEQUAL (docs/reference/rendering.md)
+depth_eq_relax	1

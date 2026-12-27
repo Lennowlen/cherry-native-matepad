@@ -30,7 +30,7 @@ static qstate S;
 enum { NQS = 8 };
 static qstate g_qs[NQS]; static int g_nqs;
 enum { NSLOT = 8 };
-enum { NCHUNK = 32 };
+enum { NCHUNK = 80, NCHUNK_SHORT = 32 };   // the parts a submission may have after its first (chunk); how many of its parts are cut at DM_VK_CHUNK draws, the later ones at twice that (part_draws)
 static struct { VkCommandBuffer cb; uint64_t fence; VkCommandBuffer x[NCHUNK]; VkFence vf; int vf_on; } g_slot[NSLOT];   // vf: set when its commit had no timeline signal (vf_on)   // x: the command buffers a submission goes on in once it hands its first part to the queue (chunk)
 static unsigned g_slot_i;
 static int g_chunk_draws = -1, g_nx; static uint64_t g_chunk_d0;   // chunk(): draws a part, parts this submission, draws at its part's start
@@ -426,15 +426,16 @@ static void post_run(void *ops_, int n) {   // the completion thread, in submiss
         if (ops[i].kind == 2 && ops[i].v) {   // a segment timestamp: the completion time less the GPU time from this report to the last
             uint64_t back = (uint64_t)((double)(tmax - gq[q++]) * g_sq_ns); uint64_t tk = nvn_timestamp_from_ns(g > back ? g - back : 0), tt = ops[i].type;
             uint64_t rec[2] = {DM_GAME_RENDER_COND ? 0 : tk, tk}; (void)tt;
-            memcpy((void *)(uintptr_t)ops[i].addr, rec, sizeof rec); continue;
+            dm_guest_write_prepare((void *)(uintptr_t)ops[i].addr, sizeof rec); memcpy((void *)(uintptr_t)ops[i].addr, rec, sizeof rec); continue;
         }
-        if (ops[i].kind == 1) { volatile uint32_t *v = (volatile uint32_t *)(uintptr_t)ops[i].addr; if (ops[i].mode == NVN_EVENT_SIGNAL_MODE_ADD) *v += ops[i].v; else *v = ops[i].v;
+        // every guest store below is announced first, as oq_done's is: unannounced, it faulted on a write-protected page and released the run of pages around it
+        if (ops[i].kind == 1) { volatile uint32_t *v = (volatile uint32_t *)(uintptr_t)ops[i].addr; dm_guest_write_prepare((void *)v, sizeof *v); if (ops[i].mode == NVN_EVENT_SIGNAL_MODE_ADD) *v += ops[i].v; else *v = ops[i].v;
                                 vka_qtrace(QT_LAND, 0, vka_done(), 0, ops[i].mode, ops[i].v, *v, 0, v); }
         else {
             // A timestamp report's counter: the time, or 0 under render_cond (as on the GPU, nvn_mtl.m rc_value). Samples passed not counted (oq_report: DM_VK_OCCLUSION=0, no query
             // pool, no reset before it, no GPU): 1, so occlusion culling keeps everything visible
             uint64_t t = ops[i].type, rec[2] = {t == NVN_COUNTER_TYPE_TIMESTAMP || t == NVN_COUNTER_TYPE_TIMESTAMP_TOP ? (DM_GAME_RENDER_COND ? 0 : ticks) : t == NVN_COUNTER_TYPE_SAMPLES_PASSED ? 1 : 0, ticks};
-            memcpy((void *)(uintptr_t)ops[i].addr, rec, sizeof rec);
+            dm_guest_write_prepare((void *)(uintptr_t)ops[i].addr, sizeof rec); memcpy((void *)(uintptr_t)ops[i].addr, rec, sizeof rec);
         }
     }
     free(ops);
@@ -756,7 +757,11 @@ void vka_rp_sub_begin(uint64_t reserved) {   // PEANUTS: known before texture pr
     if (ts_init()) {
         qf.reset(g_cb, g_qp, k * QPS, QPS); qf.write(g_cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, g_qp, k * QPS);
         if (g_stall_qp) { qf.reset(g_cb, g_stall_qp, k * (2 * M5C_STEPS), 2 * M5C_STEPS); g_slot_nsteps[k] = 0; g_step_open[k] = 0; }
-        g_slot_frame[k] = g_frame; g_slot_ts[k] = 1; g_slot_parts[k] = 1; g_part_seen = 0; gpu_tag_begin(g_frame);
+        // The frame the GPU time goes to (mtl_gpu_ms: the frame step's GPU cost, the [longframe] lines, the GPU clock floor, the ADPF reports) is the frame the game
+        // submitted this in (g_job_frame), not the frame the game is at when the replay worker gets to it. The worker runs a frame behind, so two submissions recorded
+        // while the game was at one frame were both counted there and the frame before got none. DM_VK_GPU_TIME_JOB=0 (live, a kill switch): the frame at recording
+        uint64_t gf = g_job_frame_set && VKA_ENV("DM_VK_GPU_TIME_JOB", 1) ? g_job_frame : g_frame;
+        g_slot_frame[k] = gf; g_slot_ts[k] = 1; g_slot_parts[k] = 1; g_part_seen = 0; gpu_tag_begin(gf);
         g_cur_slot = k; g_cur_part = 0; memset(g_part_info[k], 0, sizeof g_part_info[k]);
         { static uint64_t last_diag_f; if (V.mali_staging && g_frame >= last_diag_f + 300) { last_diag_f = g_frame; vka_m5b_diag_log("frame-300"); } }
         g_sq_n = 0; g_sq_base = (int)k * SEGQ; g_slot_nq[k] = 0; atomic_fetch_add(&g_slot_use[k], 1);
@@ -850,6 +855,11 @@ static void chunk(void) {
     vka_draw_cb_switch(g_cb); vka_gp_part(g_cb);
     g_chunk_d0 = g_stat_draws; g_n_chunks++;
 }
+// How many draws the part in progress takes before it is cut, for n = DM_VK_CHUNK or DM_VK_CHUNK_PASS: n in the first NCHUNK_SHORT parts, 2n in the later ones. Once no part is
+// left, all that follows is one part, which the GPU gets only when the recording ends. With 32 parts of 150 draws that part began at draw 4,800: in the long frames of Animal
+// Crossing: New Horizons at 6,800 draws the GPU waited 5 to 6 ms for the recording (0.7 ms with DM_VK_CHUNK=250, 27 parts; issue #3294). 32 parts of 150 draws and 48 of 300 go
+// as far as 32 of 600 did, 19,200 draws. Not above 300: Turnip draws a pass of 320 draws or more in tile memory, where a pass that reads its own attachment goes wrong (#1358)
+static uint64_t part_draws(int n) { return g_nx < NCHUNK_SHORT ? (uint64_t)n : 2 * (uint64_t)n; }
 // PEANUTS: DM_VK_CHUNK_PASS's default, on its own line to change after a wider comparison: 150 since 2026-11-21 (was 600), measured only on Breath of the Wild with
 // Turnip (see DM_VK_CHUNK above). Each in-pass split ends the pass and opens it again with loadOp LOAD, a store and a load of its targets on a tiler, in every game
 #define VKA_CHUNK_PASS_DEFAULT 150   // PEANUTS: DM_VK_CHUNK_PASS default
@@ -869,7 +879,7 @@ static inline void chunk_check(void) {
     if (!g_cb || g_nx >= NCHUNK) return;   // no part left: chunk() would do nothing and leave the draw count, so every later draw would end its pass
     uint64_t in = g_stat_draws - g_chunk_d0;
     int arch_opt = vka_mali_arch_opt_on();
-    if (g_chunk_draws > 0 && in >= (uint64_t)g_chunk_draws && vka_rp_split_ok(&S.rt, S.has_rt)) { vka_rp_end(); chunk(); return; }
+    if (g_chunk_draws > 0 && in >= part_draws(g_chunk_draws) && vka_rp_split_ok(&S.rt, S.has_rt)) { vka_rp_end(); chunk(); return; }
     int cp = VKA_ENV("DM_VK_CHUNK_PASS", arch_opt ? 600 : VKA_CHUNK_PASS_DEFAULT);   // PEANUTS: MB-6 G3-Zero validated 600 under Mali ARCH_OPT; 150 otherwise
     if (arch_opt && in >= (uint64_t)VKA_CHUNK_PASS_DEFAULT) {
         if (vka_rp_open_for(&S.rt, S.has_rt) && !cp) {
@@ -880,7 +890,7 @@ static inline void chunk_check(void) {
             if (g_n_sub != last_ac) { last_ac = g_n_sub; atomic_fetch_add_explicit(&g_m5b_diag.arch_opt_chunk_splits_avoided, 1, memory_order_relaxed); }
         }
     }
-    if (cp > 0 && in >= (uint64_t)cp && vka_rp_open_for(&S.rt, S.has_rt)) {
+    if (cp > 0 && in >= part_draws(cp) && vka_rp_open_for(&S.rt, S.has_rt)) {
         uint32_t w = 0, h = 0; int dep = vka_rp_depth(&w, &h);
         if ((uint64_t)w * h >= (16ull << 20)) return;   // a 6400x6400 ink map costs ~400 MB to store and load on a tiler: never split it mid-pass for chunking
         if (VKA_ENV("DM_VK_PARTLOG", 0)) VLOG("part split inside a pass of %ux%u%s", w, h, dep ? " with depth" : "");
@@ -895,6 +905,7 @@ enum { NCARRY = 64 };
 static carry_t g_carry[NCARRY]; static int g_ncarry;
 static pop *carry_take(uint64_t fence, uint64_t signal, pop *ops, int *n) {
     if (!signal) {
+        if (!*n) return NULL;   // An empty batch would stay in g_carry when a covering signal finds no effects to collect.
         // A counter report's segment timestamp (kind 2, v: its query in the slot's range, q0: the slot's use) is read when the effects run, which can be after the slot is
         // reused (it waits for its own fence, not the timeline): sh_save keeps the slot's results at its reuse. (Before 2026-11-12 such a report took the completion time, the
         // same for every report carried to one signal: a game reading the GPU time between two of them read 0 ms, Ocarina of Time's dynamic resolution with the GPU waits on)
@@ -970,9 +981,14 @@ static uint64_t sub_commit(uint64_t reserved, int has_sig, uint64_t signal) {
         static _Atomic int nred; if (atomic_fetch_add(&nred, 1) < 8) VRED("submission %llu: %d (its effects run without the GPU)", (unsigned long long)fence, r);
         vka_qtrace(QT_SUBMIT_ERR, S.serial, fence, 0, (uint32_t)r, 0, 0, 0, NULL);
         VkResult sr = VK_SUCCESS;
-        if (signal) {
-            pthread_mutex_lock(&V.qmu);   // signalled by the host: later submissions may wait for it
-            sr = vka_hung() ? VK_ERROR_DEVICE_LOST : vka_host_signal(V.tl, signal);
+        // Later submissions and SyncWaits may wait for its value: an empty batch signals it once the GPU work queued before it is done. A host signal at once would pass
+        // that work (an early SyncWait, scratch and staging reused while read; VUID-VkSemaphoreSignalInfo-value-03259), so the host signals only after the queue is idle
+        if (signal) sr = vka_hung() ? VK_ERROR_DEVICE_LOST : vka_submit(VK_NULL_HANDLE, signal, 0, NULL, NULL, NULL, VK_NULL_HANDLE);
+        if (signal && sr && !vka_hung()) {
+            VRED_ONCE("submission %llu: its timeline value %llu not queued either (%d): signalled by the host once the queue is idle", (unsigned long long)fence, (unsigned long long)signal, sr);
+            vka_queue_idle();
+            pthread_mutex_lock(&V.qmu);
+            sr = vka_host_signal(V.tl, signal);
             if (!sr && signal > V.tl_queued) __atomic_store_n(&V.tl_queued, signal, __ATOMIC_RELEASE);
             pthread_mutex_unlock(&V.qmu);
         }
@@ -1005,7 +1021,10 @@ int mtl_wait_acq(uint64_t fence, uint64_t timeout_ns) { int r = vka_wait_done(fe
 void mtl_finish(void) { vka_wait_done(vka_fence_last(), UINT64_MAX); if (V.mali_staging) vka_tex_gw_sync_done(vka_done()); }
 void mtl_present_flush(void);
 void vka_pso_pause(int on);
-void mtl_drain(void) { vka_pso_pause(1); vka_pso_save(1); mtl_present_flush(); mtl_finish(); if (vka_ok()) vka_queue_idle(); }
+// The pipeline threads are paused last, once nothing submitted is left to replay. A draw or dispatch that is not skipped waits for a pipeline another thread has taken or
+// queued (vka_pso.c vka_gfx_pipeline_now, busy_wait): with the threads paused first it was never made, and this wait, on the app's UI thread, did not end. A submission
+// still queued also lifts the pause as it begins (vka_rp_sub_begin). The save stays first: the drain can take as long as a compile, and the app may be stopped meanwhile
+void mtl_drain(void) { vka_pso_save(1); mtl_present_flush(); mtl_finish(); if (vka_ok()) vka_queue_idle(); vka_pso_pause(1); }
 
 // ---------- Buffers ----------
 static void buf_copy(uint64_t src, uint64_t dst, uint64_t n) {
@@ -1365,7 +1384,7 @@ static inline void mali_xfer_barrier(VkCommandBuffer cb) {
 }
 static VkImageAspectFlags copy_aspect(const vka_img *im, const char *what) {
     if (im->f.kind == 0 || im->f.kind == 1 || im->f.kind == 2) return VK_IMAGE_ASPECT_COLOR_BIT;
-    if (im->f.vk == VK_FORMAT_D16_UNORM || im->f.vk == VK_FORMAT_D32_SFLOAT) return VK_IMAGE_ASPECT_DEPTH_BIT;
+    if (im->f.vk == VK_FORMAT_D16_UNORM || im->f.vk == VK_FORMAT_D32_SFLOAT || vka_d16_wide(&im->f)) return VK_IMAGE_ASPECT_DEPTH_BIT;
     if (im->f.vk == VK_FORMAT_S8_UINT) return VK_IMAGE_ASPECT_STENCIL_BIT;
     VRED_ONCE("%s of a packed depth-stencil texture (format %#x) is not on Vulkan yet: NVN's buffer layout interleaves what Vulkan copies by aspect", what, im->d.format);
     return 0;
@@ -1440,6 +1459,136 @@ static void flush_wait_cb(void) {
     part_begin(&pa);
     vka_draw_cb_switch(g_cb);
 }
+typedef struct { VkBuffer b; VkDeviceSize o, len, dst_off; } cbt_chunk_t;
+
+// GPU-direct BCn decode for copy_bt(to_tex=1): binds the shadow/placed VkBuffer directly (or bounces via
+// GPU vkCmdCopyBuffer when offset-unaligned or split across placed/virtual-pool chunks), avoiding CPU readback waits.
+// Returns 1 when decoded on GPU into *s_dec_out (with *used_gpu_dec_out = 1), 0 for atomic no-side-effect fallback.
+static int copy_bt_gpu_direct(vka_img *im, const p_copy_b2t *c, int nz, size_t row, size_t rows, size_t img,
+                              uint64_t span, int native_bw, int native_bpb, size_t dec_span,
+                              size_t packed_pitch, size_t packed_total,
+                              vka_span *s_dec_out, int *used_gpu_dec_out) {
+    int cbt_def = (VKA_ENV("DM_VK_MALI_BC_DECODE", 0) == 3) ? 1 : 0;
+    if (!V.mali_staging || !VKA_ENV("DM_VK_MALI_CBT_DIRECT", cbt_def)) return 0;
+    if (row < packed_pitch || (nz > 1 && (img % row != 0 || img < row * rows))) return 0;
+    size_t row_blocks_sz = row / (size_t)native_bpb;
+    size_t slice_rows_sz = (nz == 1) ? rows : (img / row);
+    if (!row_blocks_sz || row_blocks_sz > INT32_MAX / 4u || !slice_rows_sz || slice_rows_sz > INT32_MAX / 4u) return 0;
+
+    uint32_t gx = ((uint32_t)c->r.width + 7u) / 8u, gy = ((uint32_t)c->r.height + 7u) / 8u;
+    uint32_t limx = V.props.limits.maxComputeWorkGroupCount[0];
+    uint32_t limy = V.props.limits.maxComputeWorkGroupCount[1];
+    uint32_t limz = V.props.limits.maxComputeWorkGroupCount[2];
+    if ((limx && gx > limx) || (limy && gy > limy) || (limz && (uint32_t)nz > limz)) return 0;
+    if (V.sb_range && ((VkDeviceSize)span > V.sb_range || (VkDeviceSize)dec_span > V.sb_range)) return 0;
+    if (!vka_bc_gpu_init()) return 0;
+
+    VkDeviceSize align = vka_mali_bc_scratch_align();
+    VkBuffer src_b = VK_NULL_HANDLE;
+    VkDeviceSize src_o = 0;
+    int contig = vka_gpu_addr(c->src, span, &src_b, &src_o);
+    int aligned_direct = contig && (src_o % align == 0);
+
+    cbt_chunk_t inline_chunks[64];
+    cbt_chunk_t *chunks = inline_chunks;
+    int nchunks = 0, chunk_cap = 64;
+    if (!aligned_direct) {
+        if (contig) {
+            chunks[nchunks++] = (cbt_chunk_t){src_b, src_o, (VkDeviceSize)span, 0};
+        } else {
+            uint64_t done = 0;
+            while (done < span) {
+                VkBuffer cb = VK_NULL_HANDLE;
+                VkDeviceSize co = 0;
+                uint64_t k = vka_gpu_addr_run(c->src + done, span - done, &cb, &co);
+                if (!k) {
+                    if (chunks != inline_chunks) free(chunks);
+                    return 0;
+                }
+                if (nchunks == chunk_cap) {
+                    int ncap = chunk_cap * 2;
+                    cbt_chunk_t *nc = (chunks == inline_chunks)
+                        ? malloc((size_t)ncap * sizeof *nc)
+                        : realloc(chunks, (size_t)ncap * sizeof *nc);
+                    if (!nc) {
+                        if (chunks != inline_chunks) free(chunks);
+                        return 0;
+                    }
+                    if (chunks == inline_chunks) memcpy(nc, inline_chunks, (size_t)nchunks * sizeof *nc);
+                    chunks = nc;
+                    chunk_cap = ncap;
+                }
+                chunks[nchunks++] = (cbt_chunk_t){cb, co, (VkDeviceSize)k, (VkDeviceSize)done};
+                done += k;
+            }
+        }
+    }
+
+    vka_span s_in = {0}, s_dec = {0};
+    if (!aligned_direct && !vka_scratch((VkDeviceSize)span, align, &s_in)) {
+        if (chunks != inline_chunks) free(chunks);
+        vka_bc_prof_fb(4); // scratch_fail
+        return 0;
+    }
+    if (!vka_scratch((VkDeviceSize)dec_span, align, &s_dec)) {
+        if (chunks != inline_chunks) free(chunks);
+        vka_bc_prof_fb(4); // scratch_fail
+        return 0;
+    }
+
+    uint64_t sync_t0 = now_ns();
+    vka_tex_gw_sync_cpu_to_gpu_src(c->src, span, 1, M6E_SRC_EXEC_COPY);
+    uint64_t sync_ns = now_ns() - sync_t0;
+
+    if (!aligned_direct) {
+        for (int i = 0; i < nchunks; i++) {
+            VkBufferCopy bc = {chunks[i].o, s_in.off + chunks[i].dst_off, chunks[i].len};
+            vk.vkCmdCopyBuffer(g_cb, chunks[i].b, s_in.buf, 1, &bc);
+        }
+        VkMemoryBarrier t2c = {
+            VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+            .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+            .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
+        };
+        vk.vkCmdPipelineBarrier(g_cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                0, 1, &t2c, 0, NULL, 0, NULL);
+        if (chunks != inline_chunks) free(chunks);
+    }
+
+    uint64_t gpu_t0 = now_ns();
+    if (!vka_bc_gpu_dispatch(g_cb, im->d.format,
+                             aligned_direct ? src_b : s_in.buf,
+                             aligned_direct ? src_o : s_in.off,
+                             (VkDeviceSize)span,
+                             s_dec.buf, s_dec.off, (VkDeviceSize)dec_span,
+                             (uint32_t)c->r.width, (uint32_t)c->r.height, (uint32_t)nz,
+                             (uint32_t)row_blocks_sz, (uint32_t)slice_rows_sz)) {
+        vka_bc_prof_fb(5); // dispatch_fail
+        return 0;
+    }
+    uint64_t gpu_rec_ns = now_ns() - gpu_t0;
+    uint64_t temp_bytes = (uint64_t)dec_span + (aligned_direct ? 0ull : (uint64_t)span);
+    vka_bc_prof_gpu_note(VKA_BC_SITE_COPY_BT, im->serial, im->d.format,
+                         (uint32_t)c->r.width, (uint32_t)c->r.height,
+                         packed_total, dec_span, gpu_rec_ns, sync_ns, temp_bytes, 1);
+    if (aligned_direct) {
+        static _Atomic int logged_dir;
+        if (!atomic_exchange(&logged_dir, 1))
+            VLOG("P1 cbt-direct: zero-copy SSBO decode active serial=%llu %ux%u fmt=%#x off=%#llx",
+                 (unsigned long long)im->serial, c->r.width, c->r.height, im->d.format, (unsigned long long)src_o);
+    } else {
+        static _Atomic int logged_bnc;
+        if (!atomic_exchange(&logged_bnc, 1))
+            VLOG("P1 cbt-direct: GPU bounce/gather decode active serial=%llu %ux%u fmt=%#x chunks=%d contig=%d",
+                 (unsigned long long)im->serial, c->r.width, c->r.height, im->d.format, nchunks, contig);
+    }
+    *s_dec_out = s_dec;
+    *used_gpu_dec_out = 1;
+    (void)native_bw;
+    return 1;
+}
+
 // Buffer ↔ texture: c->src is the buffer's guest address. Rows are SetCopyRowStride bytes apart (tightly packed without it), layers / slices SetCopyImageStride
 static void copy_bt(const p_copy_b2t *c, int to_tex) {
     g_part_info[g_cur_slot][g_cur_part < NCHUNK + 1 ? g_cur_part : NCHUNK].copies++;
@@ -1471,42 +1620,6 @@ static void copy_bt(const p_copy_b2t *c, int to_tex) {
             VRED_ONCE("CopyTextureToBuffer from Mali software-decoded BCn texture not supported; skipped");
             return;
         }
-        if (V.mali_staging && vka_tex_gw_since(c->src, span, 0)) {
-            uint64_t rwt0 = now_ns();
-            if (VKA_ENV("DM_VK_MALI_BATCH_READBACK", 1)) {
-                int need_flush = 0; uint64_t wait_fence = 0;
-                if (vka_tex_gw_pending_fence(c->src, span, g_readback_safe_seq, &need_flush, &wait_fence)) {
-                    if (need_flush) flush_wait_cb();
-                    else if (wait_fence) vka_wait_done(wait_fence, vka_hang_ns());
-                }
-            } else if (vka_tex_gw_since(c->src, span, g_readback_safe_seq)) {
-                flush_wait_cb();
-            }
-            vka_tex_gw_sync_done(vka_done());
-            uint64_t b0 = atomic_load_explicit(&g_m5b_diag.bytes_from_gpu, memory_order_relaxed);
-            vka_mali_sync_from_gpu(c->src, span);
-            uint64_t b1 = atomic_load_explicit(&g_m5b_diag.bytes_from_gpu, memory_order_relaxed);
-            atomic_fetch_add_explicit(&g_m5b_diag.rb_copy_bt_calls, 1, memory_order_relaxed);
-            if (b1 > b0) atomic_fetch_add_explicit(&g_m5b_diag.rb_copy_bt_bytes, b1 - b0, memory_order_relaxed);
-            atomic_fetch_add_explicit(&g_m5b_diag.readback_waits, 1, memory_order_relaxed);
-            atomic_fetch_add_explicit(&g_m5b_diag.readback_wait_ns, now_ns() - rwt0, memory_order_relaxed);
-        }
-        uint64_t bc_rb_t0 = now_ns();
-        uint8_t *bc_src = malloc(span);
-        if (!bc_src) return;
-        /* Mali staging: clamp guest memcpy to the placed segment's boundary to avoid reading past the pool's guard page.
-         * vka_addr_run returns how many bytes from c->src are inside the placed segment (at most span).
-         * If the full span is placed, cpu_read succeeds and we are done.  When only part of it is placed
-         * (address near the end of the pool), copy the available bytes and zero-fill the rest so the BCn
-         * decoder always receives a fully-initialised buffer of exactly `span` bytes. */
-        if (!vka_cpu_read(c->src, bc_src, span)) {
-            VkBuffer _b; VkDeviceSize _o;
-            uint64_t safe = vka_addr_run(c->src, span, &_b, &_o);
-            if (safe > 0) memcpy(bc_src, (const void *)(uintptr_t)c->src, (size_t)safe);
-            if (safe < span) memset(bc_src + safe, 0, span - (size_t)safe);
-        }
-        uint64_t bc_rb_ns = now_ns() - bc_rb_t0;
-
         uint32_t dst_bpp = (uint32_t)vka_bc_dst_bpp(im->d.format);
         size_t dec_span = (size_t)c->r.width * c->r.height * dst_bpp * (size_t)nz;
         uint32_t grid_w = (c->r.width + native_bw - 1) / native_bw;
@@ -1516,84 +1629,132 @@ static void copy_bt(const p_copy_b2t *c, int to_tex) {
 
         int fb_reason = 0;
         int want_gpu = vka_bc_gpu_want(im, im->d.format, (uint32_t)c->r.width, (uint32_t)c->r.height, &fb_reason);
+        int cbt_gpu_eligible = want_gpu;
+        if (!cbt_gpu_eligible && V.mali_staging && VKA_ENV("DM_VK_MALI_BC_DECODE", 0) == 3 &&
+            fb_reason == 3 && vka_tex_gw_since(c->src, span, 0)) {
+            /* BCn=3 (GPU Advanced): allow GPU-written copy_bt regions below min_px/16px to use
+             * copy_bt_gpu_direct() instead of stalling on synchronous CPU readback_wait; format,
+             * SNORM, stride/slice, sb_range, workgroup, and >=256B align guardrails still apply. */
+            cbt_gpu_eligible = 1;
+        }
         vka_span s_in = {0}, s_dec = {0};
         int use_gpu = 0, used_gpu_dec = 0;
-        if (want_gpu) {
-            VkDeviceSize align = V.sb_align ? V.sb_align : 256;
-            if (vka_scratch(packed_total, align, &s_in) && vka_scratch(dec_span, align, &s_dec)) {
-                use_gpu = 1;
-            } else {
-                vka_bc_prof_fb(4); // scratch_fail
+        int direct_done = cbt_gpu_eligible && copy_bt_gpu_direct(im, c, nz, row, rows, img, span, native_bw, native_bpb,
+                                                                 dec_span, packed_pitch, packed_total, &s_dec, &used_gpu_dec);
+        if (!direct_done) {
+            if (V.mali_staging && vka_tex_gw_since(c->src, span, 0)) {
+                uint64_t rwt0 = now_ns();
+                if (VKA_ENV("DM_VK_MALI_BATCH_READBACK", 1)) {
+                    int need_flush = 0; uint64_t wait_fence = 0;
+                    if (vka_tex_gw_pending_fence(c->src, span, g_readback_safe_seq, &need_flush, &wait_fence)) {
+                        if (need_flush) flush_wait_cb();
+                        else if (wait_fence) vka_wait_done(wait_fence, vka_hang_ns());
+                    }
+                } else if (vka_tex_gw_since(c->src, span, g_readback_safe_seq)) {
+                    flush_wait_cb();
+                }
+                vka_tex_gw_sync_done(vka_done());
+                uint64_t b0 = atomic_load_explicit(&g_m5b_diag.bytes_from_gpu, memory_order_relaxed);
+                vka_mali_sync_from_gpu(c->src, span);
+                uint64_t b1 = atomic_load_explicit(&g_m5b_diag.bytes_from_gpu, memory_order_relaxed);
+                atomic_fetch_add_explicit(&g_m5b_diag.rb_copy_bt_calls, 1, memory_order_relaxed);
+                if (b1 > b0) atomic_fetch_add_explicit(&g_m5b_diag.rb_copy_bt_bytes, b1 - b0, memory_order_relaxed);
+                atomic_fetch_add_explicit(&g_m5b_diag.readback_waits, 1, memory_order_relaxed);
+                atomic_fetch_add_explicit(&g_m5b_diag.readback_wait_ns, now_ns() - rwt0, memory_order_relaxed);
             }
-        } else if (fb_reason > 0) {
-            vka_bc_prof_fb(fb_reason);
-        }
+            uint64_t bc_rb_t0 = now_ns();
+            uint8_t *bc_src = malloc(span);
+            if (!bc_src) return;
+            /* Mali staging: clamp guest memcpy to the placed segment's boundary to avoid reading past the pool's guard page.
+             * vka_addr_run returns how many bytes from c->src are inside the placed segment (at most span).
+             * If the full span is placed, cpu_read succeeds and we are done.  When only part of it is placed
+             * (address near the end of the pool), copy the available bytes and zero-fill the rest so the BCn
+             * decoder always receives a fully-initialised buffer of exactly `span` bytes. */
+            if (!vka_cpu_read(c->src, bc_src, span)) {
+                VkBuffer _b; VkDeviceSize _o;
+                uint64_t safe = vka_addr_run(c->src, span, &_b, &_o);
+                if (safe > 0) memcpy(bc_src, (const void *)(uintptr_t)c->src, (size_t)safe);
+                if (safe < span) memset(bc_src + safe, 0, span - (size_t)safe);
+            }
+            uint64_t bc_rb_ns = now_ns() - bc_rb_t0;
 
-        if (use_gpu) {
-            for (int z = 0; z < nz; z++) {
-                const uint8_t *slice_src = bc_src + (size_t)z * img;
-                uint8_t *in_slice = s_in.ptr + (size_t)z * packed_slice;
-                if (row == packed_pitch) {
-                    memcpy(in_slice, slice_src, packed_slice);
+            if (want_gpu) {
+                VkDeviceSize align = vka_mali_bc_scratch_align();
+                if (vka_scratch(packed_total, align, &s_in) && vka_scratch(dec_span, align, &s_dec)) {
+                    use_gpu = 1;
                 } else {
-                    for (size_t y = 0; y < rows; y++) {
-                        memcpy(in_slice + y * packed_pitch, slice_src + y * row, packed_pitch);
+                    vka_bc_prof_fb(4); // scratch_fail
+                }
+            } else if (fb_reason > 0) {
+                vka_bc_prof_fb(fb_reason);
+            }
+
+            if (use_gpu) {
+                for (int z = 0; z < nz; z++) {
+                    const uint8_t *slice_src = bc_src + (size_t)z * img;
+                    uint8_t *in_slice = s_in.ptr + (size_t)z * packed_slice;
+                    if (row == packed_pitch) {
+                        memcpy(in_slice, slice_src, packed_slice);
+                    } else {
+                        for (size_t y = 0; y < rows; y++) {
+                            memcpy(in_slice + y * packed_pitch, slice_src + y * row, packed_pitch);
+                        }
                     }
                 }
-            }
-            free(bc_src);
+                free(bc_src);
 
-            int decoded_on_gpu = 0;
-            uint64_t gpu_t0 = now_ns();
-            if (vka_bc_gpu_dispatch(g_cb, im->d.format, s_in.buf, s_in.off, packed_total,
-                                    s_dec.buf, s_dec.off, dec_span,
-                                    (uint32_t)c->r.width, (uint32_t)c->r.height, (uint32_t)nz,
-                                    grid_w, (uint32_t)rows)) {
-                uint64_t gpu_rec_ns = now_ns() - gpu_t0;
-                vka_bc_prof_gpu_note(VKA_BC_SITE_COPY_BT, im->serial, im->d.format,
-                                     (uint32_t)c->r.width, (uint32_t)c->r.height,
-                                     packed_total, dec_span, gpu_rec_ns, bc_rb_ns,
-                                     (uint64_t)packed_total + (uint64_t)dec_span, 1);
-                decoded_on_gpu = 1;
-                used_gpu_dec = 1;
+                int decoded_on_gpu = 0;
+                uint64_t gpu_t0 = now_ns();
+                if (vka_bc_gpu_dispatch(g_cb, im->d.format, s_in.buf, s_in.off, packed_total,
+                                        s_dec.buf, s_dec.off, dec_span,
+                                        (uint32_t)c->r.width, (uint32_t)c->r.height, (uint32_t)nz,
+                                        grid_w, (uint32_t)rows)) {
+                    uint64_t gpu_rec_ns = now_ns() - gpu_t0;
+                    vka_bc_prof_gpu_note(VKA_BC_SITE_COPY_BT, im->serial, im->d.format,
+                                         (uint32_t)c->r.width, (uint32_t)c->r.height,
+                                         packed_total, dec_span, gpu_rec_ns, bc_rb_ns,
+                                         (uint64_t)packed_total + (uint64_t)dec_span, 1);
+                    decoded_on_gpu = 1;
+                    used_gpu_dec = 1;
+                } else {
+                    vka_bc_prof_fb(5); // dispatch_fail
+                }
+                if (!decoded_on_gpu) {
+                    uint64_t bc_cpu_t0 = now_ns();
+                    for (int z = 0; z < nz; z++) {
+                        const uint8_t *slice_src = s_in.ptr + (size_t)z * packed_slice;
+                        uint8_t *slice_dst = s_dec.ptr + (size_t)z * ((size_t)c->r.width * c->r.height * dst_bpp);
+                        vka_bc_decode(im->d.format, slice_src, slice_dst, c->r.width, c->r.height);
+                    }
+                    uint64_t bc_cpu_ns = now_ns() - bc_cpu_t0;
+                    vka_bc_prof_note(VKA_BC_SITE_COPY_BT, im->serial, im->d.format, (uint32_t)c->r.width, (uint32_t)c->r.height,
+                                     packed_total, dec_span, bc_cpu_ns, bc_rb_ns);
+                }
             } else {
-                vka_bc_prof_fb(5); // dispatch_fail
-            }
-            if (!decoded_on_gpu) {
+                VkDeviceSize dec_align = im->mali_astc_out ? vka_mali_bc_scratch_align() : 16;
+                if (!vka_scratch(dec_span, dec_align, &s_dec)) {
+                    free(bc_src);
+                    return;
+                }
+                uint8_t *packed_buf = (row == packed_pitch) ? NULL : malloc(packed_slice);
                 uint64_t bc_cpu_t0 = now_ns();
                 for (int z = 0; z < nz; z++) {
-                    const uint8_t *slice_src = s_in.ptr + (size_t)z * packed_slice;
+                    const uint8_t *slice_src = bc_src + (size_t)z * img;
+                    if (packed_buf) {
+                        for (size_t y = 0; y < rows; y++) {
+                            memcpy(packed_buf + y * packed_pitch, slice_src + y * row, packed_pitch);
+                        }
+                        slice_src = packed_buf;
+                    }
                     uint8_t *slice_dst = s_dec.ptr + (size_t)z * ((size_t)c->r.width * c->r.height * dst_bpp);
                     vka_bc_decode(im->d.format, slice_src, slice_dst, c->r.width, c->r.height);
                 }
                 uint64_t bc_cpu_ns = now_ns() - bc_cpu_t0;
+                free(packed_buf);
+                free(bc_src);
                 vka_bc_prof_note(VKA_BC_SITE_COPY_BT, im->serial, im->d.format, (uint32_t)c->r.width, (uint32_t)c->r.height,
                                  packed_total, dec_span, bc_cpu_ns, bc_rb_ns);
             }
-        } else {
-            VkDeviceSize dec_align = im->mali_astc_out ? (V.sb_align ? V.sb_align : 256) : 16;
-            if (!vka_scratch(dec_span, dec_align, &s_dec)) {
-                free(bc_src);
-                return;
-            }
-            uint8_t *packed_buf = (row == packed_pitch) ? NULL : malloc(packed_slice);
-            uint64_t bc_cpu_t0 = now_ns();
-            for (int z = 0; z < nz; z++) {
-                const uint8_t *slice_src = bc_src + (size_t)z * img;
-                if (packed_buf) {
-                    for (size_t y = 0; y < rows; y++) {
-                        memcpy(packed_buf + y * packed_pitch, slice_src + y * row, packed_pitch);
-                    }
-                    slice_src = packed_buf;
-                }
-                uint8_t *slice_dst = s_dec.ptr + (size_t)z * ((size_t)c->r.width * c->r.height * dst_bpp);
-                vka_bc_decode(im->d.format, slice_src, slice_dst, c->r.width, c->r.height);
-            }
-            uint64_t bc_cpu_ns = now_ns() - bc_cpu_t0;
-            free(packed_buf);
-            free(bc_src);
-            vka_bc_prof_note(VKA_BC_SITE_COPY_BT, im->serial, im->d.format, (uint32_t)c->r.width, (uint32_t)c->r.height,
-                             packed_total, dec_span, bc_cpu_ns, bc_rb_ns);
         }
 
         if (im->mali_astc_out && !is3d) {
@@ -1655,13 +1816,13 @@ static void copy_bt(const p_copy_b2t *c, int to_tex) {
     for (int z = 0; z < (is3d ? 1 : nz) && n < 64; z++)
         rg[n++] = (VkBufferImageCopy){(bounce ? s.off : o) + (is3d ? 0 : z * img), (uint32_t)(row / f->bpb * f->bw), (uint32_t)(img / row * f->bh),
             {asp, lv, is3d ? 0 : l0 + (uint32_t)c->r.zoffset + (uint32_t)z, 1}, {c->r.xoffset, c->r.yoffset, is3d ? c->r.zoffset : 0}, {(uint32_t)c->r.width, (uint32_t)c->r.height, is3d ? (uint32_t)nz : 1}};
-    if (to_tex) { vk.vkCmdCopyBufferToImage(g_cb, bounce ? s.buf : b, im->img, VK_IMAGE_LAYOUT_GENERAL, (uint32_t)n, rg); vka_img_written(im);
+    if (to_tex) { vka_b2i(g_cb, bounce ? s.buf : b, im, (uint32_t)n, rg); vka_img_written(im);
         // PEANUTS(upstream-candidate): LEGO CITY UNDERCOVER moves texture storage with GPU buffer copies and the copy's result was only in the VkImage: the same bytes into the block-linear storage, in queue order
         if (!is3d) for (int z = 0; z < nz; z++) if (!vka_tex_b2t_mirror(g_cb, im, c->tex, lv_game, l0 + (unsigned)(c->r.zoffset + z), &c->r, bounce ? s.buf : b, (bounce ? s.off : o) + (VkDeviceSize)z * img, row, row * rows)) break;
     }
     else {
         vka_tex_gw_opaque(c->src, span);
-        vk.vkCmdCopyImageToBuffer(g_cb, im->img, VK_IMAGE_LAYOUT_GENERAL, bounce ? s.buf : b, (uint32_t)n, rg);
+        vka_i2b(g_cb, im, bounce ? s.buf : b, (uint32_t)n, rg);
         if (bounce) {
             mali_xfer_barrier(g_cb);
             size_t wb = row, srow = S.copy_stride ? (size_t)S.copy_stride : wb, simg = S.copy_img_stride ? (size_t)S.copy_img_stride : srow * rows;

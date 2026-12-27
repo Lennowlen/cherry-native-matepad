@@ -30,6 +30,7 @@ void vka_fps_fg_metrics(float fg_gpu_ms, uint64_t real_n, uint64_t gen_n, uint64
 
 static _Atomic int g_on = -1, g_engine = -1, g_fg_mode = 0, g_mult = 2, g_target, g_flow = 75, g_zfg_mode = 0, g_state, g_show_real = 1;
 static char g_reason[256] = "off";
+static _Atomic int g_lsfg_asked;   // LSFG chosen (DM_FG_BACKEND, the in-game panel): this engine has only ZeroFG, which never stands in for it
 static pthread_mutex_t g_rmu = PTHREAD_MUTEX_INITIALIZER;
 static void reason(const char *fmt, const char *a) { pthread_mutex_lock(&g_rmu); snprintf(g_reason, sizeof g_reason, fmt, a); pthread_mutex_unlock(&g_rmu); }
 
@@ -45,7 +46,8 @@ static void settings_init(void) {
     if ((e = getenv("DM_LSFG_FLOW"))) atomic_store(&g_flow, atoi(e));
     if ((e = getenv("DM_ZEROFG_MODE"))) atomic_store(&g_zfg_mode, atoi(e));
     const char *eng = getenv("DM_FG_ENGINE");
-    int req_eng = (eng && *eng) ? atoi(eng) : 0;
+    int req_eng = (eng && *eng) ? atoi(eng) : (e = getenv("DM_LSFG")) && atoi(e) ? 2 : 0;   // the launcher's switch (DM_LSFG) is ZeroFG here
+    if ((e = getenv("DM_FG_BACKEND"))) atomic_store(&g_lsfg_asked, !strcmp(e, "lsfg"));
     if (req_eng != 2) req_eng = 0;   // MaliPeanutGPT: ZeroFG (2) or OFF (0) only; LSFG dormant
     atomic_store(&g_on, req_eng > 0 ? 1 : 0);
     atomic_compare_exchange_strong(&g_engine, &exp, req_eng);
@@ -79,6 +81,9 @@ void nxhost_framegen_set3(int engine, int fg_mode, int multiplier, int target_ra
     atomic_store(&g_engine, engine);
     VLOG("frame generation: engine=%d mode=%d x%d target=%d fps zfg_mode=%d", engine, fg_mode, atomic_load(&g_mult), atomic_load(&g_target), atomic_load(&g_zfg_mode));
 }
+
+const char *nxhost_framegen_backend(void) { return atomic_load(&g_state) > 0 ? "zerofg" : ""; }
+void nxhost_framegen_backend_set(const char *name) { if (name) atomic_store(&g_lsfg_asked, !strcmp(name, "lsfg")); }
 
 int nxhost_framegen_status(char *buf, int n) {
     settings_init();
@@ -281,7 +286,7 @@ static struct {
     VkFormat out_fmt;
     vka_img *in_ring[2], *out[VKA_FG_MAX];
     VkImageView in_view[2], out_view[VKA_FG_MAX];
-    int in_idx;
+    int in_idx, laid;   // laid: the ring and the outputs have their first layout
     uint64_t seq, prev_serial;
     uint32_t ctx_seq;
     VkCommandPool pool;
@@ -341,7 +346,7 @@ static void zfg_teardown(void) {
     }
     lsfg_pacer_reset(&Z.pacer);
     Z.count = 0; Z.warm_streak = 0; Z.prev_ng = 0; Z.out_period = 0; Z.longer_since = 0;
-    Z.seq = 0; Z.in_idx = 0; Z.prev_serial = 0; Z.last_real_t = 0; Z.next_out_t = 0; Z.dt_ema = 0;
+    Z.seq = 0; Z.in_idx = 0; Z.laid = 0; Z.prev_serial = 0; Z.last_real_t = 0; Z.next_out_t = 0; Z.dt_ema = 0;
     if (Z.state > 0) Z.state = 0;
 }
 
@@ -495,6 +500,11 @@ static int zfg_frame(uint64_t serial, const int *crop, double period, uint64_t f
     vk.vkBeginCommandBuffer(cb, &bi);
     vka_barrier(cb);
 
+    if (!Z.laid) {   // UNDEFINED to GENERAL, before the first copy into the ring
+        for (int i = 0; i < 2; i++) vka_img_barrier(cb, Z.in_ring[i]->img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+        for (int i = 0; i < VKA_FG_MAX; i++) vka_img_barrier(cb, Z.out[i]->img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+        Z.laid = 1;
+    }
     int cur_slot = Z.in_idx & 1;
     int prev_slot = 1 - cur_slot;
     if (wv) {
@@ -625,6 +635,14 @@ int vka_fg_frame(uint64_t serial, const int *crop, double period, uint64_t fence
         vka_fps_fg(F.state < 0 ? -1 : 0, 1);
         vka_fps_fg_metrics(-1.0f, 0, 0, 0);
         return 0;
+    }
+    if (engine == 2 && atomic_load(&g_lsfg_asked)) {
+        if (F.chain) teardown();
+#ifdef NX_ZEROFG
+        if (Z.in_ring[0] || Z.out[0]) zfg_teardown();
+#endif
+        if (atomic_exchange(&g_state, -1) != -1) reason("%s", "LSFG is not in this GPU's engine: pick ZeroFG");
+        vka_fps_fg(-1, 1); return 0;
     }
     if (engine == 2) {
         if (F.chain) teardown();

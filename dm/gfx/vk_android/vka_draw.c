@@ -6,7 +6,9 @@
 // texel buffers, viewport swizzles other than a y flip, indexed patch draws with primitive restart on
 #if defined(__ANDROID__)
 #include "vka.h"
+#include "vka_psosync.h"
 #include "vka_texprobe.h"
+#include "vka_color_alias.h"
 #include "vka_spvpatch.h"
 #include "vka_tf.h"
 #include "vka_tess.h"
@@ -267,6 +269,7 @@ VkDescriptorSet vka_set_alloc(VkDescriptorSetLayout l) {
 
 // ---------- The render pass ----------
 static struct {
+    uint8_t omitted;   // colour slots left empty: another slot has their view (vka_color_alias.h)
     int on, classic; VkRect2D area; uint32_t full_w, full_h, layers, samples; int area_cut, half;   // half: over a half-size shadow map alone (vka_img.half); classic: begun as a VkRenderPass (DM_VK_CLASSIC_RP); area_cut: area narrowed by DM_VK_RP_AREA
     uint32_t ncolor; VkFormat cf[8]; uint8_t ckind[8]; VkFormat df, sf;
     vka_img *cim[8]; uint32_t clv[8], cl0[8]; int nci;   // the colour attachments (DM_VK_NANSCAN)
@@ -745,7 +748,14 @@ static int er_trim_colors(const p_set_rt *rt, const vka_dstate *d) {
     }
     return 1;
 }
-static int rp_begin(const p_set_rt *rt, int has_rt, const p_scissor *sc, int has_sc, const vka_dstate *d, int capture) {
+// The colour outputs this draw writes (after Banana Native #1142)
+static uint8_t draw_rast_colors(const vka_shader *fs, const vka_dstate *d) {
+    if (d->rast_discard || !fs || !fs->e) return 0;
+    uint8_t m = 0;
+    for (int i = 0; i < 8; i++) if ((fs->e->fout_mask >> i & 1) && ((d->chmask.mask >> (4 * i)) & fs->fcomp[i] & 0xf)) m |= (uint8_t)(1u << i);
+    return m;
+}
+static int rp_begin(const p_set_rt *rt, int has_rt, const p_scissor *sc, int has_sc, const vka_dstate *d, int capture, const vka_shader *fs) {
     if (R.on && R.trim && (d->chmask.mask & 0xfff000u)) vka_rp_end();   // a slot left out is written now: opened again with every target
     if (R.on) { if (!g_pass_keep || (rt_same(rt, has_rt, &R.rt, R.has_rt) && rp_area_fits(sc, has_sc, d, rt, has_rt))) return 1; vka_rp_end(); }   // a new SET_RT of other targets ends the pass at its first draw (exec does not)   // a new SET_RT of other targets ends the pass at its first draw (exec does not)
     if (vka_ind_split()) { void vka_part_split(void); vka_part_split(); }   // DM_VK_IND_PEEK=4: the work before this pass in a part of its own (ind_peek)
@@ -800,6 +810,22 @@ static int rp_begin(const p_set_rt *rt, int has_rt, const p_scissor *sc, int has
         if (im->mip_pgen && t->serial > im->serial && t->serial > im->mip_serial) vka_mip_target(im, t, g_cb);
         vka_img_written(im, VKA_SUP_BIND);
         if (!im->gpu_first || (im->mip_pgen && im->gpu_last != vka_rp_fence())) R.undrawn |= 1u << i;
+    }
+    // The same view bound at several colour slots (Breath of the Wild's shrine passes write slots 1 and 3 and bind their views again at 2 and 4): a tiled GPU may store the
+    // unwritten copy last, tile by tile, over the picture. The one slot the shader writes keeps the view, the others stay empty; pending clears follow it in their order.
+    // After Filip Michalski's fix in Peanuts Native (#3646) and Banana Native (#1142). DM_VK_COLOR_ALIAS=0 (live): as before
+    if (VKA_ENV("DM_VK_COLOR_ALIAS", 1)) for (int i = 0, grouped = 0; i + 1 < n; i++) if (ca[i].imageView && !(grouped >> i & 1)) {
+        uint8_t views = (uint8_t)(1u << i);
+        for (int j = i + 1; j < n; j++) if (ca[j].imageView == ca[i].imageView) views |= (uint8_t)(1u << j);
+        if (views == (1u << i)) continue;
+        grouped |= views;
+        int owner = vka_rp_color_owner(views, draw_rast_colors(fs, d));
+        if (owner < 0) continue;
+        static _Atomic int told; if (!atomic_exchange(&told, 1)) VLOG("one view at several colour slots (mask %#x): kept at slot %d, the one written (DM_VK_COLOR_ALIAS=0: at all of them)", views, owner);
+        for (int j = i; j < n; j++) if (j != owner && (views >> j & 1)) {
+            for (int k = 0; k < PC.n; k++) if (PC.c[k].ci == j) PC.c[k].ci = owner;
+            ca[j].imageView = VK_NULL_HANDLE; R.cf[j] = VK_FORMAT_UNDEFINED; R.omitted |= (uint8_t)(1u << j);
+        }
     }
     R.ncolor = (uint32_t)n; R.trim = trim;
     VkRenderingAttachmentInfo *dp = NULL, *sp = NULL;
@@ -1151,12 +1177,18 @@ static void key_topology(vka_gkey *k, VkPrimitiveTopology t, const vka_dstate *d
     k->topo = (uint8_t)topo_class(t);
     k->patch_cp = k->topo == VK_PRIMITIVE_TOPOLOGY_PATCH_LIST ? (uint8_t)d->patch_size : 0;
 }
+// The control section of the stage shader s has in program p. A program lists its shaders in any order (nvnProgramSetShaders), so the stage is found by its key; the shader at
+// place st otherwise. The Witcher 3's tessellated programs have no evaluation shader at place 4: read by place, its terrain kept triangles and half of every patch was missing
+static const uint8_t *stage_ctl(const prog_t *p, unsigned st, const vka_shader *s, uint32_t *size) {
+    uint8_t k[8]; for (unsigned i = 0; i < p->nstage && i < 6; i++) if (prog_key(p, i, k) && vka_shlib_key(k) == s->key) return nvn_prog_ctl(p, i, size);
+    return nvn_prog_ctl(p, st, size);
+}
 // NVN2: the domain, spacing and winding of a patch draw, from the control sections of its evaluation and control programs (vka_tess.h). DM_VK_TESS_MODES=0: the module's own.
 // Two kinds of ELDEN RING programs whose sections name no domain write quad levels: the soft particles of the fog walls and the ribbons of the Guidance of Grace
 static void key_tess(vka_gkey *k, const vka_dstate *d, vka_shader *const sh[]) {
     if (!k->patch_cp || !sh[3] || !sh[4] || !vka_nvn2() || !VKA_ENV("DM_VK_TESS_MODES", 1)) return;
     if (d->bst[4]) {
-        uint32_t dn = 0, hn = 0; const uint8_t *dc = nvn_prog_ctl(d->bst[4], 4, &dn), *hc = d->bst[3] ? nvn_prog_ctl(d->bst[3], 3, &hn) : NULL;
+        uint32_t dn = 0, hn = 0; const uint8_t *dc = stage_ctl(d->bst[4], 4, sh[4], &dn), *hc = d->bst[3] ? stage_ctl(d->bst[3], 3, sh[3], &hn) : NULL;
         k->tess_mode = (uint8_t)vka_tess_mode(vka_tess_decl(dc, dn), vka_tess_decl(hc, hn));
     }
     if (!k->tess_mode && er_game()) {
@@ -1834,6 +1866,8 @@ static const uint64_t *sampler_pairs(const vka_shader *sh, const vka_res *r, int
 }
 static uint64_t g_bind_frame, g_bind_fence;
 // One stage's results as descriptor writes. 0 = the draw cannot run (logged)
+static VkViewport draw_viewport(const vka_dstate *d, uint32_t fw, uint32_t fh);
+static int g_depth_copy;   // the stage being written is the profile's vk_depth_copy pixel shader behind its vertex shader (set by the caller of stage_writes, on the replay thread)
 static inline __attribute__((always_inline)) int stage_write_descriptors(const vka_dstate *d, int st, const vka_shader *sh, const vka_res *r, int n, int pool, c0_at *c0, int filter_enabled) {
     VkDescriptorBufferInfo map = {0};
     const uint8_t *table = NULL;
@@ -1873,6 +1907,13 @@ static inline __attribute__((always_inline)) int stage_write_descriptors(const v
                 break;
             case VKA_R_C1: if (sh->c1_len) *bi = (VkDescriptorBufferInfo){sh->c1.buf, sh->c1.off, (sh->c1_len + 15) & ~(VkDeviceSize)15}; else ok = 0; break;
             case VKA_R_SUPPORT:
+                if (g_depth_copy) {   // the rectangle, then the downsampling vertex shader's own offset in source texels (vka_depth_copy.frag; vk_depth_copy's `down`)
+                    VkViewport vp = draw_viewport(d, R.full_w << R.half, R.full_h << R.half);
+                    float nudge = DM_GAME_DEPTH_COPY_DOWN ? -0.01f : 0.0f, rect[8] = {vp.x, vp.y + vp.height, vp.width, -vp.height, nudge, nudge, 0, 0};
+                    vka_span s; if (!vka_scratch(VKA_SUPPORT_SIZE, V.ub_align, &s)) return 0;
+                    memcpy(s.ptr, g_support.ptr, VKA_SUPPORT_SIZE); memcpy(s.ptr, rect, sizeof rect);
+                    *bi = (VkDescriptorBufferInfo){s.buf, s.off, VKA_SUPPORT_SIZE}; break;
+                }
                 if (vka_rs_on() && rs_support(d, st, sh, bi)) break;   // PEANUTS (350): with the resolution scale in it (above)
                 if (st == 1 && (sh->e->flags & DMSH_VK_F_ALPHA_TEST) && d->color.alpha_func && d->color.alpha_func != NVN_ALPHA_FUNC_ALWAYS) {   // word 0: the alpha test's reference
                     vka_span s;
@@ -2248,6 +2289,11 @@ static int bind_sets(const vka_dstate *d, vka_shader *const sh[VKA_NSTAGE], cons
         if (n < 0) { static _Atomic int k; if (atomic_fetch_add(&k, 1) < 16) VRED("shader %016llx: %s; skipped", (unsigned long long)s->key, g_wk.why[st]); return 0; }
         any_pool |= g_wk.pool[st];
         if ((g_wk.pool[st] & VKA_USES_IMG_POOL) && !g_sets_dry) vka_tex_img_pool_use(bp == VK_PIPELINE_BIND_POINT_COMPUTE ? g_cb : VK_NULL_HANDLE);   // the images it can name exist before it runs
+        if (st == 5 && (g_wk.pool[st] & VKA_USES_IMG_POOL) && bp == VK_PIPELINE_BIND_POINT_COMPUTE && !g_sets_dry) {
+            if (VKA_ENV("DM_VK_IMG_POOL_TEX", 1)) for (int i = 0; i < g_wk.n[5]; i++) for (int k = 0; k < s->n_img_at; k++) { const vka_res *x = &g_wk.r[5][i];
+                if (x->desc != VK_DESCRIPTOR_TYPE_STORAGE_BUFFER || x->what != VKA_R_BUF || !x->addr || x->binding != s->img_at[k] >> 8) continue;
+                vka_img *im = vka_tex_img_pool_tex(g_cb, x->addr + 4ull * (s->img_at[k] & 255)); if (im && g_noutputs < 512) g_outputs[g_noutputs++] = im; }
+        }
         if (st == 5 && (g_wk.pool[st] & VKA_USES_IMG_POOL) && bp == VK_PIPELINE_BIND_POINT_COMPUTE && !g_sets_dry && vka_tex_img_pool_left())
             for (int i = 0; i < g_wk.n[5]; i++) { const vka_res *x = &g_wk.r[5][i];
                 if (x->desc != VK_DESCRIPTOR_TYPE_STORAGE_BUFFER || x->what != VKA_R_BUF || !x->addr) continue;
@@ -2275,6 +2321,8 @@ static int bind_sets(const vka_dstate *d, vka_shader *const sh[VKA_NSTAGE], cons
             }
         }
         uint32_t first = g_w.n;
+        g_depth_copy = st == 1 && V.qcom_old && s->key == DM_GAME_DEPTH_COPY_FS && sh[0] && sh[0]->key == DM_GAME_DEPTH_COPY_VS && !sh[2] && !sh[3] && !sh[4] && !R.ncolor && R.df &&
+                         vka_depth_copy_module(s->lib, s->e);
         if (!stage_writes(d, st, s, g_wk.r[st], n, g_wk.pool[st], st == 5 ? c0 : NULL)) return 0;
         if (st == 1 && lighting && lighting->info.buffer) g_w.bi[first + lighting->resource_index] = lighting->info;
     }
@@ -2336,6 +2384,18 @@ static int ahead_images(vka_shader *const sh[VKA_NSTAGE]) {
             for (int j = 0; j < n; j++) if (ids[j] == r[i].tid) { memmove(ids + j, ids + j + 1, (--n - j) * sizeof *ids); break; }
     }
     return n && vka_tex_ahead(ids, n);
+}
+// Textures these stages sample through the pool table whose slot has no image yet, by the storage buffer words their modules load the handles from (tex_at): made before the draw or
+// dispatch reads them (vka_tex.c vka_tex_pool_missing)
+static int pool_words(vka_shader *const sh[VKA_NSTAGE], uint32_t *words, int cap) {
+    int m = 0;
+    for (int st = 0; st < VKA_NSTAGE; st++) if (sh[st] && sh[st]->n_tex_at && g_wk.pool[st]) {
+        const vka_shader *s = sh[st]; const vka_res *r = g_wk.r[st]; uint64_t a[48]; int n = 0;
+        for (int i = 0; i < g_wk.n[st]; i++) if (r[i].desc == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER && r[i].what == VKA_R_BUF && r[i].addr)
+            for (int k = 0; k < s->n_tex_at && n < 48; k++) if (s->tex_at[k] >> 8 == r[i].binding) a[n++] = r[i].addr + 4ull * (s->tex_at[k] & 255);
+        if (n && m + n <= cap) m += vka_tex_pool_missing(a, n, words + m);
+    }
+    return m;
 }
 // Images first used by a draw (from the walk, walk_all), or remade with storage use (vka_tex.c img_storage_upgrade): dry = only whether there is one
 static int make_images(const vka_dstate *d, vka_shader *const sh[VKA_NSTAGE], int dry) {
@@ -2827,6 +2887,22 @@ static void rt_fs_note(uint64_t fs, int mesh) {
         VLOG("rt fs log: frames %llu-%llu, pixel shaders in passes of 4+ colour targets (draws; m = mesh draw):%s", (unsigned long long)f0, (unsigned long long)f, b);
         nk = 0; f0 = f;
     }
+}
+// DM_OOT_CUBE_EVERY=<n> (live, 1): Ocarina of Time draws the scene around the player into one 128x128 face of a cube each frame (125 to 210 draws, for reflections). With n
+// over 1 a face keeps its picture and is drawn again only every n-th time its turn comes. Faces are told by their storage and layer, and one is left alone only while at
+// least six are drawn in turn: a target drawn over for every face, or a cube just begun, gets every draw
+typedef struct { const uint8_t *mem; uint32_t layer, visits; uint64_t frame; int rest; } cube_face;
+static int oot_cube_rest(const p_set_rt *rt, int has_rt) {
+    static cube_face f[16];
+    if (!has_rt || rt->n != 1 || !rt->color[0] || !rt->depth || rt->color[0]->d.width != 128 || rt->color[0]->d.height != 128) return 0;
+    int every = VKA_ENV("DM_OOT_CUBE_EVERY", 1); static int oot = -1; if (oot < 0) oot = !strcmp(DM_GAME_ID, "0400486024DEC000");
+    if (!oot || every <= 1) return 0;
+    uint64_t vka_frame(void); uint64_t now = vka_frame(); const uint8_t *mem = rt->color[0]->mem; uint32_t layer = rt->has_cview[0] ? rt->cview[0].min_layer : 0;
+    cube_face *e = NULL, *old = &f[0]; int n = 0;
+    for (int i = 0; i < 16; i++) { if (f[i].mem == mem && f[i].layer == layer) e = &f[i]; if (f[i].mem && now - f[i].frame <= 60) n++; if (f[i].frame < old->frame) old = &f[i]; }
+    if (!e) { e = old; *e = (cube_face){mem, layer, 0, 0, 0}; VLOG("reflection cube face: storage %p layer %u, format %#x", (const void *)mem, layer, rt->color[0]->d.format); }
+    if (e->frame != now) { if (now - e->frame > 60) e->visits = 0; e->visits++; e->frame = now; e->rest = n >= 6 && e->visits > 1 && (e->visits + layer) % (uint32_t)every; }
+    return e->rest;
 }
 // DM_VK_TINT_FS=<fragment key>[,…] (live, up to 8; diagnostic): every float colour target those pixel shaders write blends to magenta (the blend constant times one plus
 // the target times zero), so a draw that paints black, which dropping (DM_VK_SKIP_FS) cannot show over a depth prepass, shows where it lands. Depth, stencil, the channel
@@ -3361,6 +3437,7 @@ static void draw_body(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_sci
     static vka_tf_indices tf_indices;   // prepared and bound on the replay thread
     int mesh = dw && dw->prim == NVN_PRIM_MESH;
     memu_ent *memu_e = NULL;   // a mesh draw through compute (vka_memu_draw.inc): drawn as a vertex draw of the arena
+    vka_shader *pid_fs = NULL;   // its pixel shader's form that reads the mesh program's primitive ID (vka_memu_fs_of): the pipeline's alone, all else goes by the library's
     int eq_relax = 0;   // mesh_cut: EQUAL drawn as LEQUAL
     if (mesh) {
         if (!V.mesh && !V.memu) SKIPD(VKS_MESH, "mesh draw (nvnCommandBufferDrawMeshTasks) on a device without VK_EXT_mesh_shader (or DM_VK_MESH=0): skipped");
@@ -3407,6 +3484,11 @@ static void draw_body(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_sci
             if (memu_e->ms != sh[7] || memu_e->ts != sh[6]) {   // the look-ahead's state at this draw was not the replay's: its compute work and vertex shader are another program's
                 vka_memu_n_skip++;
                 SKIP("mesh draw through compute prepared for mesh %016llx, drawn with mesh %016llx (the look-ahead's state differed): skipped", memu_e->ms ? (unsigned long long)memu_e->ms->key : 0ull, (unsigned long long)sh[7]->key);
+            }
+            int pid = vka_memu_pid(sh[7], sh[1]);
+            if (pid && (pid != memu_e->pid || !(pid_fs = vka_memu_fs_of(sh[1], vka_memu_pid_at(pid))))) {   // (as above: prepared for another pixel shader)
+                vka_memu_n_skip++;
+                SKIP("mesh draw through compute of mesh %016llx: the primitive ID pixel shader %016llx reads was not prepared: skipped", (unsigned long long)sh[7]->key, (unsigned long long)sh[1]->key);
             }
             sh[0] = memu_e->vs; sh[6] = sh[7] = NULL; mesh = 0;
         }
@@ -3466,6 +3548,7 @@ static void draw_body(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_sci
         SKIP("an indirect draw of %s is not on Vulkan yet: skipped", expand == 1 ? (di ? "indexed quads" : dw->mdi_cnt ? "multi-draw quads" : "quads (conversion unavailable)") : "a line loop");
     if (sh[1]) rt_fs_note(sh[1]->key, mesh);
     if (sh[1] && (!mesh || VKA_ENV("DM_VK_SKIP_FS_MESH", 0)) && skip_fs(sh[1]->key)) { g_skipped++; return; }   // DM_VK_SKIP_FS_MESH=1 (live, diagnostic): mesh draws too
+    if (oot_cube_rest(rt, has_rt)) { g_skipped++; return; }
     tint_save tint __attribute__((cleanup(tint_restore))) = {0};
     if (sh[1] && tint_fs(sh[1]->key)) tint_apply(&tint, d);
     if (bisect_drop(sh) || vka_cap_dry()) { g_skipped++; return; }   // (a dry capture: nothing more goes to the GPU, vka_capture.c)
@@ -3498,9 +3581,11 @@ static void draw_body(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_sci
         vka_rp_end(); make_images(d, sh, 0);
         if (group) vka_tex_ahead_end();
     }
+    if (VKA_ENV("DM_VK_POOL_HANDLES", 1)) { uint32_t pw[48 * VKA_NSTAGE]; int np = pool_words(sh, pw, 48 * VKA_NSTAGE); if (np) { vka_rp_end(); vka_tex_handle_prefetch(g_cb, pw, (size_t)np); } }
     if (vka_rs_on()) rs_fetch_fix(sh, d);   // PEANUTS (350): DM_RES_SCALE: a shader that fetches by pixel sees its 2D textures at one scale
     if (R.on && R.bar_pending && bar_hazard(sh, d)) { g_bar_late++; vka_rp_end(); }   // the game barrier taken inside the pass is needed here: the pass ends (its full barrier) first
     if (R.on && UB.n && ub_hazard(d, sh, mesh, dw, di)) vka_rp_end();
+    if (R.on && R.omitted && (R.omitted & draw_rast_colors(sh[1], d))) vka_rp_end();   // it writes a slot the pass left empty (vka_color_alias.h)
     if (R.on && (R.df || R.sf) && rt_same(rt, has_rt, &R.rt, R.has_rt)) {   // SetRenderTargets of the same targets between a depth write and sampling depth (or sampling depth then writing it)
         int ds = (R.rt_cont || !R.dread) ? depth_sampled(sh, d) : 0;
         int hd_ = R.df != VK_FORMAT_UNDEFINED, hs_ = R.sf != VK_FORMAT_UNDEFINED;
@@ -3536,7 +3621,7 @@ static void draw_body(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_sci
     }
     lighting_snapshot lighting = {0};
     if (sh[1] && !d->rast_discard && !facility_lighting_snapshot(sh[1], &lighting)) { g_skipped++; return; }
-    if (!rp_begin(rt, has_rt && !capture, sc, has_sc, d, capture)) { g_skipped++; return; }
+    if (!rp_begin(rt, has_rt && !capture, sc, has_sc, d, capture, sh[1])) { g_skipped++; return; }
     if ((R.df || R.sf) && !R.dread && depth_sampled(sh, d)) R.dread = 1;
     if (!R.swrite && draw_writes(sh, d)) {
         R.swrite = 1;
@@ -3612,14 +3697,17 @@ static void draw_body(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_sci
     PT(4);
     if (vka_pso_late_on()) {   // DM_VK_PSO_ASYNC_BLEND: the draw's state the key does not hold, as set below (vka_lateblend.h); the key's blend is read on a miss (vka_pso.c late_draw)
         int ldw = R.df != VK_FORMAT_UNDEFINED && d->ds.dt && d->ds.dw;
+        int lzt = R.df != VK_FORMAT_UNDEFINED && d->ds.dt && d->ds.df >= NVN_DEPTH_FUNC_NEVER && d->ds.df < NVN_DEPTH_FUNC_ALWAYS;   // (a test that always passes limits nothing)
         #define LSOP(x) (uint8_t)((x) >= 1 && (x) <= 8 ? (x) - 1 : 0)   // (as SOP below: VkStencilOp, KEEP = 0)
         const uint8_t lso[6] = {LSOP(d->ds.fail_f), LSOP(d->ds.zpass_f), LSOP(d->ds.zfail_f), LSOP(d->ds.fail_b), LSOP(d->ds.zpass_b), LSOP(d->ds.zfail_b)};
         #undef LSOP
         int lsw = vklb_stencil_writes(R.sf != VK_FORMAT_UNDEFINED && d->ds.st, d->st_wmask[0], d->st_wmask[1], lso);
         int lmw = !ldw && !lsw && R.swrite && draw_writes(sh, d);   // (R.swrite clear: this draw writes no memory, set above)
-        vka_pso_late = (vklb_draw){(uint8_t)ldw, (uint8_t)lsw, (uint8_t)(d->rast_discard != 0), (uint8_t)lmw, (uint8_t)(mesh != 0)};
+        vka_pso_late = (vklb_draw){(uint8_t)ldw, (uint8_t)lsw, (uint8_t)(d->rast_discard != 0), (uint8_t)lmw, (uint8_t)lzt, (uint8_t)(mesh != 0)};
     }
+    vka_shader *lib_fs = sh[1]; if (pid_fs) sh[1] = pid_fs;
     VkPipeline p = vka_gfx_pipeline(sh, &lay, &k);
+    sh[1] = lib_fs;
     if (vka_hung()) return;   // another thread can report loss during a frame-path compile
     if (!p && R.grid_slots) grid_draw_note(d, sh, &k, dw, di, 0, vka_pso_wait ? "async_skip" : "pipeline_refused");
     if (!p) { g_skipped++; if (vks_pipeline_counts(vka_pso_wait)) g_skip_dev[VKS_PIPELINE]++; return; }   // the driver refused it (logged when it was made); one still being made in the background is not the driver's (vka_skipwarn.h)
@@ -3713,7 +3801,8 @@ static void draw_body(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_sci
     // and a mobile driver that schedules the prepass's and the material pass's vertex shaders differently gives depths a few ulps apart, so EQUAL fails and the G-buffer
     // stays empty where the prepass drew (black shapes with the right outline). Metal has -fpreserve-invariance for this; here EQUAL is drawn as LEQUAL or GEQUAL, in the
     // direction of the last depth-writing draw (GREATER / GEQUAL: reversed Z), which passes the same fragments the prepass left plus those a few ulps off.
-    // A workaround for the driver's arithmetic (cause outside the host). DM_VK_DEPTH_EQ_RELAX (live): 1 (default) on, 0 as the game asks
+    // A workaround for the driver's arithmetic (cause outside the host), on in the RE Engine's profiles only (depth_eq_relax 1): any other game that marks pixels by an exact depth
+    // (hair and leaves cut out in the prepass, a depth value as a mask) loses the mark with it. DM_VK_DEPTH_EQ_RELAX (live): 1 on, 0 (default) as the game asks
     // The direction is kept per depth image (the last depth-writing, non-EQUAL test into that image): one global direction took a shadow map's LEQUAL for the scene's
     // reversed-Z (GEQUAL) G-buffer, and LEQUAL there also passed the surfaces behind the visible one, so hidden material draws painted over it. An image with no depth
     // write seen yet takes the depth mode's usual direction for NVN games with near = 0 (reversed Z: GEQUAL) when DM_VK_DEPTH_EQ_RELAX=1; =2 always LEQUAL, =3 always GEQUAL
@@ -3724,7 +3813,7 @@ static void draw_body(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_sci
           int rev = d->ds.df == NVN_DEPTH_FUNC_GREATER || d->ds.df == NVN_DEPTH_FUNC_GEQUAL;
           if (k < 0) { k = (int)(nd++ % 32); dir[k].im = zi; }
           dir[k].rev = rev; }
-      int mode = VKA_ENV("DM_VK_DEPTH_EQ_RELAX", 1);
+      int mode = VKA_ENV("DM_VK_DEPTH_EQ_RELAX", DM_GAME_DEPTH_EQ_RELAX);   // (the profile's depth_eq_relax, 0 without one)
       if (dfv == NVN_DEPTH_FUNC_EQUAL && mode) {
           int rev = mode == 3 ? 1 : mode == 2 ? 0 : k >= 0 ? dir[k].rev : 1;
           dfv = rev ? NVN_DEPTH_FUNC_GEQUAL : NVN_DEPTH_FUNC_LEQUAL;
@@ -3883,6 +3972,7 @@ static void draw_body(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_sci
             ib_bind(qib, 0, VK_INDEX_TYPE_UINT32);
             vk.vkCmdDrawIndexedIndirect(g_cb, qb, qo, 1, 20);
         } else {
+            if ((dw ? dw->count : di->count) <= 0) return;
             uint32_t count = (uint32_t)(dw ? dw->count : di->count), *src = NULL;
             if (di && !(src = read_indices(di->ibuf, di->itype, count))) SKIP("indices at %#llx are not readable: the draw is skipped", (unsigned long long)di->ibuf);
             uint32_t nout = expand == 1 ? count / 4 * 6 : count + 1; vka_span s;
@@ -4020,7 +4110,18 @@ int vka_is_ndve_key(uint64_t k) {
 // Buffer textures bound as texel buffers (vka_tbuf.c) too: their views are of the texture's own format, so a float image over an R32_UINT one read the counts it holds converted
 // (Orbitals: Unreal's Niagara draw-argument compute 742f0130cd7af9e4 read a particle count of 75 from its RWBuffer<uint> as 0x37160000, 75 x 2^-23, and wrote that as the
 // instance count of an indexed indirect draw: 924 million quads, a GPU timeout seconds into the first area)
-static VkPipeline cs_pipe(vka_shader *cs, const vka_layout *lay) {
+// The same for textures and images picked at run time: the class of the texture each handle word names now (vka_spvpatch.c vka_spv_pool_retype). DM_VK_POOL_RETYPE=0 (live): floats, as before
+static void pool_masks(const vka_shader *cs, uint64_t *um, uint64_t *sm) {
+    const vka_res *r = g_wk.r[5];
+    for (int i = 0; i < g_wk.n[5]; i++) if (r[i].desc == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER && r[i].what == VKA_R_BUF && r[i].addr)
+        for (int k = 0; k < cs->n_tex_at + cs->n_im_at; k++) {
+            uint32_t at = k < cs->n_tex_at ? cs->tex_at[k] : cs->im_at[k - cs->n_tex_at];
+            if (at >> 8 != r[i].binding) continue;
+            int id = vka_tex_img_handle(r[i].addr + 4ull * (at & 255)), c = id > 0 ? vka_tex_id_class_rec(id) : 0; uint64_t bit = 1ull << (k < cs->n_tex_at ? k : 48 + k - cs->n_tex_at);
+            if (c == 1) *um |= bit; else if (c == 2) *sm |= bit;
+        }
+}
+static VkPipeline cs_pipe(vka_shader *cs, const vka_layout *lay, int may_skip) {
     uint64_t um = 0, sm = 0, fm = 0, rc = 0, rs = 0, rx = 0; vka_res *r = g_wk.r[5];
     int ret = VKA_ENV("DM_VK_IMG_RETYPE", 1);
     {
@@ -4046,16 +4147,17 @@ static VkPipeline cs_pipe(vka_shader *cs, const vka_layout *lay) {
         uint64_t mixed = (um & sm) | ((um | sm) & fm); um &= ~mixed; sm &= ~mixed;   // (an array binding with elements of more than one class keeps its float type)
     }
     rc = rect_bits(rc, rs, rx | um | sm);
+    if (cs->pool_rt && ret && VKA_ENV("DM_VK_POOL_RETYPE", 1)) { um = sm = rc = 0; pool_masks(cs, &um, &sm); }
     if (um | sm | rc) {
-        VkPipeline q = vka_cs_pipeline_img(cs, lay, um | rc, sm | rc);
-        if (!q && rc && (um | sm) && !vka_pso_wait) q = vka_cs_pipeline_img(cs, lay, um, sm);   // (refused with the rectangle textures: the retypes alone)
+        VkPipeline q = vka_cs_pipeline_img(cs, lay, um | rc, sm | rc, may_skip);
+        if (!q && rc && (um | sm) && !vka_pso_wait) q = vka_cs_pipeline_img(cs, lay, um, sm, may_skip);   // (refused with the rectangle textures: the retypes alone)
         if (q) {
             for (int i = 0; i < g_wk.n[5]; i++) if ((r[i].what == VKA_R_IMG || r[i].what == VKA_R_TEX) && r[i].binding < 64 && ((um | sm) >> r[i].binding & 1)) r[i].dim |= um >> r[i].binding & 1 ? DMSH_VK_DIM_UINT : DMSH_VK_DIM_SINT;
             return q;
         }
         if (vka_pso_wait) return VK_NULL_HANDLE;   // being made in the background: the dispatch skipped, not run with the base pipeline
     }
-    return vka_cs_pipeline_frame(cs, lay);   // (VK_NULL_HANDLE while being made in the background, DM_VK_CS_ASYNC: the dispatch skipped)
+    return vka_cs_pipeline_frame(cs, lay, may_skip);   // (VK_NULL_HANDLE while being made in the background, DM_VK_CS_ASYNC: the dispatch skipped)
 }
 // ---------- FSR 1 in place of a game's neural upscaler (DM_VK_NDSR) ----------
 // AMD's EASU (and RCAS, DM_VK_NDSR_SHARP) as compute passes from the upscaler's input texture to its output image (vka_ndsr_fsr.h, dm/gfx/vk_android/fsr/): edge-adaptive
@@ -4454,8 +4556,9 @@ void vka_dispatch(vka_dstate *d, const p_dispatch *dp) {
     }
     c0_at c0 = {0};
     walk_all(d, sh);
+    if (VKA_ENV("DM_VK_POOL_HANDLES", 1)) { uint32_t pw[48 * VKA_NSTAGE]; int np = pool_words(sh, pw, 48 * VKA_NSTAGE); if (np) { vka_rp_end(); vka_tex_handle_prefetch(g_cb, pw, (size_t)np); } }
     if (vka_rs_on()) rs_fetch_fix(sh, d);   // PEANUTS (350): DM_RES_SCALE: a shader that fetches by pixel sees its 2D textures at one scale
-    VkPipeline p = cs_pipe(sh[5], &lay);   // (from the walk: the retyped pipeline or the base one, only the one dispatched)
+    VkPipeline p = cs_pipe(sh[5], &lay, !vkps_single_buffer_writer(sh[5]->e, sh[5]->b, dp->x, dp->y, dp->z, dp->ind));   // (from the walk: the retyped pipeline or the base one, only the one dispatched)
     if (vka_hung()) return;   // a hang declared while the pipeline was made (this fork)
     if (!p) { g_skipped++; if (vks_pipeline_counts(vka_pso_wait)) g_skip_dev[VKS_PIPELINE]++; return; }
     if (g_do_nk || g_do_all) dobj_note(sh[5]->key, g_wk.r[5], g_wk.n[5]);   // DM_VK_DISP_OBJ (g_do_nk -1: not read yet)

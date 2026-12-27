@@ -50,7 +50,7 @@ import java.util.regex.Pattern;
  *     stops and leaves a notification with Resume.</li>
  * <li>Battery below 20 % and not charging (PackPolicy): the tool is interrupted, the job waits (paused, wake lock released) and goes on by itself when charging. Each pause and
  *     each going on is a line in the step's log with the thermal status, the thermal headroom and the battery. Heat does not pause the job: a step that starts at thermal status
- *     SEVERE or worse uses one worker (PackPolicy.workers); a step already running keeps the workers it started with.</li>
+ *     CRITICAL or worse uses two workers at most (PackPolicy.workers); a step already running keeps the workers it started with.</li>
  * <li>Android 14+'s 6 hours a day for dataSync services (onTimeout): paused like Pause, reason "timeout"; the launcher's Resume, once the app is open, goes on.</li>
  * </ul>
  * The launcher binds with a Messenger (MSG_REGISTER with replyTo) and gets MSG_STATE messages, data "job" = job.json's text, as the job changes.
@@ -391,16 +391,25 @@ public final class PackService extends Service {
         }
     }
 
+    /**
+     * How long a paused tool may take to stop by itself before the process ends. The shaders step gets less: it stops only between batches of up to 128 shaders, and
+     * each finished shader is already a file of its own (written aside, then renamed; so is the library), so ending it loses only the shaders in hand
+     */
+    private static final int STOP_GRACE_MS = 20_000, STOP_GRACE_SHADERS_MS = 4_000;
+
     private void requestStop(String reason) {
+        Job asked = job;
+        int step = asked == null || asked == checkJob ? -1 : asked.next();
+        final int grace = step >= 0 && Job.STEPS[step].equals("shaders") ? STOP_GRACE_SHADERS_MS : STOP_GRACE_MS;
         stopReason = reason;
         engine.interrupt();
         synchronized (lock) { lock.notifyAll(); }
         Thread w = worker;
-        // a tool that does not stop within 20 s goes with the process: every step is restartable, and the job says paused
+        // a tool that does not stop within its grace goes with the process: every step is restartable, and the job says paused
         main.postDelayed(() -> {
             if (w != null && w.isAlive() && worker == w) {
                 Job j = job;
-                stepLog(j, "the tool did not stop within 20 s of the " + reason + " pause: ending the process (the step runs again on Resume)");
+                stepLog(j, "the tool did not stop within " + grace / 1000 + " s of the " + reason + " pause: ending the process (the step runs again on Resume)");
                 if (j != null && j != checkJob) {   // PEANUTS: the full check's job stays done (the check goes on another time)
                     j.state("paused", reason, null);
                     save(j, true);
@@ -409,7 +418,7 @@ public final class PackService extends Service {
                 }
                 Process.killProcess(Process.myPid());
             }
-        }, 20_000);
+        }, grace);
     }
 
     // ---- Battery and heat ----
@@ -449,7 +458,7 @@ public final class PackService extends Service {
 
     private String readings() { return PackPolicy.readings(batteryPct, charging, thermal, headroom()); }
 
-    /** The automatic pause (PackPolicy): below 20 % on battery. Heat does not pause: a step started hot uses one worker */
+    /** The automatic pause (PackPolicy): below 20 % on battery. Heat does not pause: a step started at CRITICAL uses fewer workers */
     private void policy() {
         String r = PackPolicy.reason(batteryPct, charging, thermal, autoReason, heatOverride);
         String was = autoReason;
@@ -747,6 +756,7 @@ public final class PackService extends Service {
                 File dir = log.getParentFile();
                 if (dir != null) dir.mkdirs();
                 Files.write(log.toPath(), new byte[0]);   // a new log for each upgrade; the tool appends to it
+                engine.clearenv();
                 // the build's settings that make its bytes (the zstd level of a rewritten module: the result must be a full build's byte for byte) and its threads
                 PackEngine.setenv("DMSH_VK_ZSTD_LEVEL", "6");   // as the shaders step (step below)
                 PackEngine.setenv("J", String.valueOf(Math.max(1, Math.min(8, Runtime.getRuntime().availableProcessors()))));
@@ -859,6 +869,7 @@ public final class PackService extends Service {
                         {"DM_NUP_FD", ""}, {"DM_SPLIT_RESUME", ""}, {"PN_HOLD_FILE", ""}, {"TMPDIR", getCacheDir().getPath()}, {"PN_MOD_SHADERS_WORK", new File(getCacheDir(), "mod_shaders").getPath()},
                         {"XLATE", Chains.s1() ? "libdmsh_xlate_s1.so" : "libdmsh_xlate.so"}, {"SPIRV_VAL", "libSPIRV-Tools-shared.so"}, {"DMSH_VK_ZSTD_LEVEL", "3"}, {"DMSH_VK_XLATE_J", String.valueOf(Math.min(mem.xlate, 4))},
                         {"DMSH_VK_PROCS", String.valueOf(mem.workers)}, {"DMSH_VK_WORKER", w}, {"DMSH_VK_WORKERS", workers}};
+                engine.clearenv();
                 for (String[] kv : env) PackEngine.setenv(kv[0], kv[1]);
                 int ok = 0;
                 for (String md : mods) {
@@ -965,7 +976,7 @@ public final class PackService extends Service {
         String keysFrom = ShaderLibs.SELECTED;   // where the shaders step's key list comes from, for its log line
         String absentFile = "";   // the shaders this dump lacks (absent-shaders.tsv), for vk_android_build.py's pair expansion (DMSH_VK_ABSENT_FILE)
         String otherVersionsNote = null;   // the line for a dump that lacks only other listed versions' shaders (ShaderLibs.otherVersionsLine), for the step's log
-        // The tools' arguments: the in-process forms (pack_android.py --in-process: the rewriter in the same Python; shader_split.py with J=1 below: no process pool;
+        // The tools' arguments: the in-process forms (pack_android.py --in-process: the rewriter in the same Python; shader_split.py: worker interpreters, no processes;
         // vk_android_build.py with the translator and the validator as libraries, XLATE / SPIRV_VAL below; the app's process must not fork, ONDEVICE.md "No subprocesses").
         // The split is resumable by RomFS file: its scan results are kept in the app's own storage (Job.splitScan, DM_SPLIT_RESUME, shader_split.py ScanCache) and a rerun scans only the files
         // that have none; it writes its outputs into split/ at its end, which counts as complete only once its marker is written after them (Outputs: no folder is
@@ -990,6 +1001,7 @@ public final class PackService extends Service {
             case "split":
                 // only outputs a stopped run may have half written: the split writes them all at its end; what it kept is in Job.splitScan. The marker goes first
                 Outputs.begin(split);
+                dropAdoptedTables(new File(PackNative.repo(), "dm/games/" + j.titleId()));   // another dump's tables must not choose the files this split reads
                 Job.deleteTree(splitTmp);   // left by an older build, which wrote into split.tmp/ and renamed it
                 tool = "dm/gfx/tools/shader_split.py";
                 argv = new String[] {upRomfs, upMain, new File(split, "pkg").getPath(),
@@ -1025,6 +1037,14 @@ public final class PackService extends Service {
                 String empty = emptySplit(j, split);
                 if (empty != null) return empty;
                 // PEANUTS end
+                // Try anyway compares nothing, but a profile without tables still needs this dump's: Cyberpunk 2077's shaders step stopped at once, no shader_pairs.tsv (issue 32)
+                if (j.tryAnyway() && !engine.simulated()) {
+                    try {
+                        adoptSplitTables(new File(PackNative.repo(), "dm/games/" + j.titleId()), split);
+                    } catch (IOException e) {
+                        return "cannot keep the dump's shader tables: " + e.getMessage();
+                    }
+                }
                 String bad = j.tryAnyway() ? null : splitMatchesProfile(j, split);
                 if (bad != null) return bad;
                 tool = engine.simulated() ? "dm/gfx/tools/vk_android_build.py" : "dm/peanuts/reuse/shader_reuse.py";   // PEANUTS: vk_android_build.py run by a wrapper that keeps the older library's shaders whose translation is the same (issue #120)
@@ -1117,20 +1137,19 @@ public final class PackService extends Service {
             for (ShaderResults.Failed f : again) b.append("[retry] translating again, it failed before: ").append(f).append('\n');
             if (b.length() > 0) Files.write(log.toPath(), b.toString().getBytes(StandardCharsets.UTF_8), java.nio.file.StandardOpenOption.APPEND);
         }
-        int workers = PackPolicy.workers(Runtime.getRuntime().availableProcessors() - 2, thermal);   // heat: one worker, never a pause (PackPolicy)
+        int workers = PackPolicy.workers(Runtime.getRuntime().availableProcessors() - 2, thermal);   // critical heat: fewer workers, never a pause (PackPolicy)
+        engine.clearenv();   // nothing another job's step or a short tool set (its env.txt lines): only what follows, for each step again
         PackEngine.setenv("DM_GAME", j.titleId());
         PackEngine.setenv("PN_PIPELINE", DumpCheck.pipeline(j.titleId()) == 1 ? "switch1" : "switch2");   // EVOLVED: 274 §4A — the scripts' dispatch by title (01… / 04…)
         PackEngine.setenv("DM_REWRITE_J", "1");
         PackEngine.setenv("NX_PACK_JOBS", String.valueOf(workers));
-        // PEANUTS: the split's J is its process pool, one worker per fast core (CpuCores), the workers nxpack_worker (dm/peanuts/pack_worker, unpacked with the Python home) run
-        // through the linker (an app may not execute a file of its own storage) with the APK's libpython3.14.so on their library path: shader_split.py DM_SPLIT_WORKER, split_pool.py.
-        // J=1 in env.txt puts the scan back in this process
         String pyLib = engine.simulated() ? null : ((dalvik.system.BaseDexClassLoader) getClassLoader()).findLibrary("python3.14");   // PEANUTS: …/base.apk!/lib/arm64-v8a/libpython3.14.so
-        // EVOLVED: 274 §1 — the phone's split runs in this process (InProcess, android/ONDEVICE.md): the embedded Python has no _multiprocessing, so J>1 stopped it at
-        // "Finding the shaders" (ModuleNotFoundError in synchronize.py). Peanuts' worker plan applies to the Switch 1 pipeline only, which also runs J=1 (§4A.3 path b)
-        // §4A.3 — path (b) chosen: both pipelines split with J=1 in this process; nxpack_worker processes (path a) are not started, whatever the family
-        PackEngine.setenv("J", s.equals("split") ? "1" : String.valueOf(workers));
-        if (s.equals("split")) Log.i(TAG, "split workers: J 1 (in process; libpython " + pyLib + ")");
+        // The split's J: the worker interpreters of this process that scan the game's files (shader_split.py Interpreters: fewer when memory is short, one for Unreal packages
+        // and the archives of the game's own decoder), as many as the shaders step's. The embedded Python has no _multiprocessing. J=1 in env.txt puts the scan on one core
+        // again. The Switch 1 tools' split has no such workers: J=1 there
+        int splitJ = DumpCheck.pipeline(j.titleId()) == 1 ? 1 : PackPolicy.workers(CpuCores.shaderWorkers(), thermal);
+        PackEngine.setenv("J", String.valueOf(s.equals("split") ? splitJ : workers));
+        if (s.equals("split")) Log.i(TAG, "split workers: J " + splitJ + " (interpreters of this process)");
         PackEngine.setenv("DM_NXIMPORT_LIB", "libnximport_s1.so");   // 297 S1: nsp_romfs.py's importer is libnximport_s1.so (s1.gradle)
         PackEngine.setenv("DM_SPLIT_WORKER", pyLib == null ? "" : "/system/bin/linker64 " + new File(PackNative.home(), "python/bin/nxpack_worker").getPath());   // PEANUTS
         PackEngine.setenv("PN_REWRITE_J", String.valueOf(pyLib == null ? 1 : workers));   // PEANUTS: the rewrite's module in that worker, its x18 and spin phases on this many fast cores (pack_android.py pn_rewrite_worker, issue #120)
@@ -1196,6 +1215,7 @@ public final class PackService extends Service {
         // (CpuCores; android/SHADERS.md#build); the library is the same for any count. J above is then the threads of all the workers together
         int shaderWorkers = PackPolicy.workers(CpuCores.shaderWorkers(), thermal);   // (Cherry: the thermal-aware count, as before)
         PackEngine.setenv("DMSH_VK_PROCS", String.valueOf(shaderWorkers));   // PEANUTS
+        if (s.equals("shaders")) Files.write(log.toPath(), ("[workers] " + shaderWorkers + " (" + readings() + "; " + mem.why + ")\n").getBytes(StandardCharsets.UTF_8), java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.APPEND);
         // PEANUTS: worker processes instead (the split's nxpack_worker through the linker, LD_LIBRARY_PATH above; each loads libdmsh_xlate.so and SPIRV-Tools itself):
         // the Python half around the translator ran under one GIL, ~0.4 core (vk_android_build.py DMSH_VK_WORKER, split_pool.py). DMSH_VK_WORKERS=1 in env.txt turns them off
         PackEngine.setenv("DMSH_VK_WORKER", pyLib == null ? "" : "/system/bin/linker64 " + new File(PackNative.home(), "python/bin/nxpack_worker").getPath());   // PEANUTS
@@ -1309,13 +1329,29 @@ public final class PackService extends Service {
      * profile, so the comparison, vk_android_build.py and shader_reuse.py read them as they read a committed map. A profile with its own map is left as it is
      */
     static boolean adoptSplitTables(File profile, File split) throws IOException {
-        if (new File(profile, "shader_map.tsv").isFile() || !new File(split, "shader_map.tsv").isFile()) return false;
-        for (String t : new String[] {"shader_map.tsv", "shader_facts.tsv", "shader_pairs.tsv", "pso_pairs.tsv"}) {
-            File from = new File(split, t);
-            if (from.isFile()) Files.copy(from.toPath(), new File(profile, t).toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+        File mark = new File(profile, ADOPTED);
+        if (!new File(split, "shader_map.tsv").isFile() || !mark.isFile() && new File(profile, "shader_map.tsv").isFile()) return false;
+        Files.write(mark.toPath(), new byte[0]);   // first: a copy cut short is still known as one
+        for (String t : SPLIT_TABLES) {
+            File from = new File(split, t), to = new File(profile, t);
+            if (from.isFile()) Files.copy(from.toPath(), to.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            else Files.deleteIfExists(to.toPath());
         }
         Log.i(TAG, "shaders: the profile " + profile.getName() + " has no shader tables; this dump's split tables are taken as its own");
         return true;
+    }
+
+    private static final String[] SPLIT_TABLES = {"shader_map.tsv", "shader_facts.tsv", "shader_pairs.tsv", "pso_pairs.tsv"};
+    /** In a profile folder: its tables are a dump's (adoptSplitTables), not the app's own, so another dump's replace them */
+    private static final String ADOPTED = "split_tables.adopted";
+
+    /** Before a split: takes out the tables an earlier dump left in the profile (another version's, with Try anyway). The app's own tables have no marker and stay */
+    static void dropAdoptedTables(File profile) {
+        File mark = new File(profile, ADOPTED);
+        if (!mark.isFile()) return;
+        boolean gone = true;
+        for (String t : SPLIT_TABLES) { File f = new File(profile, t); gone &= !f.exists() || f.delete(); }
+        if (gone) mark.delete();
     }
 
     private String splitMatchesProfile(Job j, File split) {

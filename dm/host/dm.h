@@ -176,7 +176,9 @@ enum { OBS_UE_MALLOC = 21,                                       // Unreal's FMa
        OBS_KIRBY_PREVIEW_BUFFER = 40,                                  // Kirby Air Riders 1.3.3: the movie worker chooses whether to recycle a decoder buffer or read its picture
        OBS_MTF_GLYPH = 41,                                              // Mario Tennis Fever (nro0 1.1.1): the glyph upload's store that marks the dirty-rect ring consumed (android/mtf_glyph.c). Upstream's number is 40, which packs of Kirby Air Riders made by this fork already carry
        OBS_MONOLITH_REGION = 42,                                       // Monolith's 60 GB allocator wrapper's size load (x0) (dm/tools/monolith_region.py, hle_svc.c): param = static call-site count (upstream nxnative's 29; ours were taken)
-       OBS_MAX = 43 };   // 28-30 are Pokopia's camera gates on its own branch (android/pkp_aspect.c)
+       OBS_MEWG_CLOCK = 44,                                             // Mewgenics (main 2b5b50dd): the frame-time function's first read of its vsync clock, x9 the clock (android/mewg_clock.c)
+       OBS_MEWG_RAM = 45,                                               // Mewgenics (main 2b5b50dd): its Flash loader, the parser and the boot loop, the site in the parameter bits (android/mewg_ram.c)
+       OBS_MAX = 46 };   // 28-30 are Pokopia's camera gates on its own branch (android/pkp_aspect.c)
 // A gate number's bits from 8 up are a parameter for its callback (OBS_REGION_GOT: the register that holds the address). Callbacks read the registers; a write to x0–x29 takes
 // effect when the gate returns (entry.S restores them from the frame), which OBS_STDALLOC_INIT and OBS_UE_REGION do
 void gate_obs_set(int id, void (*fn)(uint64_t *regs, int param));

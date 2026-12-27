@@ -95,6 +95,10 @@ static int opmode(void) { return dm_opmode(); }
 // The host does not control a Switch LCD; leave the host display on.
 HLE_FORCE("_ZN2nn2oe20SwitchLcdBacklightOnEv", "turn the handheld screen on (through am); the host has no Switch LCD", void, h_oe_LcdOn, void) {}
 HLE_FORCE("_ZN2nn2oe21SwitchLcdBacklightOffEv", "turn the handheld screen off (through am); the host has no Switch LCD", void, h_oe_LcdOff, void) {}
+HLE_FORCE("_ZN2nn2oe27SetTvPowerStateMatchingModeENS0_24TvPowerStateMatchingModeE", "whether the TV's power follows the console's (through am); the host has no TV link", void, h_oe_TvPowerMatch, int mode) { (void)mode; }
+HLE_FORCE_BIG("_ZN2nn2oe28RequestToRelaunchApplicationEv", "the game asks the system to start it again (through am): the host has no relaunch, the call is logged and ignored", void, h_oe_Relaunch, void) {
+    static int once; if (!once++) LOG("[RED] oe: RequestToRelaunchApplication called: ignored (the host does not start the game again)");
+}
 // Screenshot / video recording switches: the host has no system screenshot service, no-op
 // Star Fox (SDK 21): the game marks the sections where it shows the player's own photographs (GameChat's camera pictures on screen); the system keeps those out of captures. No captures here
 HLE_FORCE("_ZN2nn2oe32BeginPresentPhotographedContentsEv", "photographed contents on screen: noted nowhere (no capture service)", void, h_oe_PhotoBegin, void) {}

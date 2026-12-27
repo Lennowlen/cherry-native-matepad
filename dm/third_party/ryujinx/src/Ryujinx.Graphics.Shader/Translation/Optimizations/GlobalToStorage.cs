@@ -14,8 +14,9 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
         private const int PushCb = 24;   // NVN2 push constants (dm/gfx/nvn/dmsh_abi.h DMSH_PUSH_BANK)
 
         // A constant buffer that holds buffer addresses: the driver's (c0: storage and uniform entries) and NVN2's push constants (c24: the buffer entries a game pushes)
-        // nxnative: c[24] is an address bank only for a host that binds a storage buffer from an address it reads there (IGpuAccessor.QueryHostStorageHandles)
-        private static bool IsAddressCb(GtsContext gtsContext, int slot) => slot == DriverReservedCb || (slot == PushCb && gtsContext.HostAddressBanks);
+        // nxnative: c[24] is an address bank for every host of Ampere code: Android binds a storage buffer from a pushed address too (vka_bind.c VKA_PUSH_REG). While it counted on
+        // the Metal host only, a pushed address plus an offset from the shader's own constants was traced to c1, a buffer with no slot to bind (Monster Hunter Stories 3)
+        private static bool IsAddressCb(GtsContext gtsContext, int slot) => slot == DriverReservedCb || (slot == PushCb && (gtsContext.HostAddressBanks || gtsContext.Ampere));
 
         enum LsMemoryType
         {

@@ -124,7 +124,7 @@
     <string name="home_pick_your_dump_folder_with">Escolha a pasta do seu dump (com base/ e updates/, se houver)</string>
     <string name="home_pick_your_game_s_nup">Escolha o arquivo .nup ou .nsp do seu jogo</string>
     <string name="home_play_anyway">Jogar mesmo assim</string>
-    <string name="home_ported_from_eden_gpl_3">Portado do Eden (GPL-3.0-or-later). O Lossless.dll é seu; nunca faz parte do app.</string>
+    <string name="home_ported_from_eden_gpl_3">O LSFG foi portado do Eden (GPL-3.0-or-later) e usa o seu próprio Lossless.dll, que nunca faz parte do app. ZeroFG de hy300leosquizz e dos colaboradores do ZeroFG (Apache-2.0).</string>
     <string name="home_reading_the_game_files">Lendo os arquivos do jogo…</string>
     <string name="home_ready">Pronto</string>
     <string name="home_ready_game_code_update_paused">Pronto · atualização do código do jogo pausada</string>
@@ -538,7 +538,7 @@
     <string name="prepare_delete_the_prepared_pack">Excluir o pacote preparado?</string>
     <string name="prepare_delete_working_files_2">Excluir arquivos de trabalho?</string>
     <string name="prepare_delete">Excluir</string>
-    <string name="settings_about_games">Jogos neste app:%1$s\n\nBaseado no nxnative de seedds. LSFG do Eden (GPL-3.0).</string>
+    <string name="settings_about_games">Jogos neste app:%1$s\n\nBaseado no nxnative de seedds. LSFG do Eden (GPL-3.0). ZeroFG de hy300leosquizz e dos colaboradores do ZeroFG (Apache-2.0).</string>
     <string name="home_the_save_at">O save: %1$s</string>
     <string name="home_copied_into_the_app">Copiado para o app: %1$s</string>
     <string name="home_game_now_uses">%1$s agora usa %2$s.</string>

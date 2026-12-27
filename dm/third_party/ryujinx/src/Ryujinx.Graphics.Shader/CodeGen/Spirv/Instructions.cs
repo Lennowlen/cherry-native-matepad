@@ -2145,6 +2145,14 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
                 return OperationResult.Invalid;
             }
 
+            // ... and its load from them reads the plane copy (CodeGenContext.MeshPlaneLoad): a mesh program cannot read its outputs
+            if (!isStore && operation.StorageKind == StorageKind.SharedMemory && context.Properties.Mesh is { IsMesh: true } readMesh && operation.SourcesCount == 2 &&
+                operation.GetSource(0) is AstOperand { Type: OperandType.Constant } readMemory && readMemory.Value == readMesh.PlaneMemoryId)
+            {
+                SpvInstruction word = context.Get(AggregateType.U32, operation.GetSource(1));
+                return new OperationResult(AggregateType.U32, context.FunctionCall(context.TypeU32(), context.MeshPlaneLoad, word));
+            }
+
             if (!isStore && operation.StorageKind == StorageKind.GlobalMemoryVector)
             {
                 return GenerateRawVectorLoad(context, operation);

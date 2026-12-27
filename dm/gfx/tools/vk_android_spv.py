@@ -1,7 +1,7 @@
 """SPIR-V reading and the few rewrites the Android Vulkan library needs (vk_android_build.py): the descriptor set / binding renumbering into the Vulkan ABI
 (dm/gfx/nvn/dmsh_abi_vk.h), vertex outputs that start as (0, 0, 0, 1), the GL depth and alpha test constants, the integer-output and dual-source variants, the
 viewport mask of an emulated passthrough geometry shader, and the facts the reflection reads (resources, vertex inputs, colour outputs, capabilities). The translator's modules are taken as they come; every rewrite keeps the module valid for spirv-val --target-env vulkan1.3."""
-import collections, re, struct
+import array, collections, itertools, operator, re, struct, sys
 
 MAGIC = 0x07230203
 # opcodes
@@ -14,6 +14,9 @@ OP_SAMPLED_IMAGE, OP_IMAGE, DEC_NON_UNIFORM = 86, 100, 5300
 OP_COMPOSITE_EXTRACT, OP_COMPOSITE_INSERT, OP_COPY_OBJECT, OP_BITCAST, OP_FADD, OP_FMUL = 81, 82, 83, 124, 129, 133
 OP_EMIT_VERTEX, OP_EMIT_STREAM_VERTEX, OP_LABEL, OP_RETURN, OP_RETURN_VALUE, OP_IMAGE_TEXEL_POINTER = 218, 220, 248, 253, 254, 60
 OP_SPEC_CONSTANT_FALSE, OP_SELECT, OP_IMAGE_READ, OP_IMAGE_WRITE = 49, 169, 98, 99
+VARIABLE_HEADS = {4 << 16 | OP_VARIABLE, 5 << 16 | OP_VARIABLE}   # first words (word count and opcode): an OpVariable without and with an initializer
+LOCAL_HEAD, STORE_HEAD, LOAD_HEAD, LABEL_HEAD = 4 << 16 | OP_VARIABLE, 3 << 16 | OP_STORE, 4 << 16 | OP_LOAD, 2 << 16 | OP_LABEL   # without initializer or memory operands
+FUNCTION_HEAD, FUNCTION_END_HEAD = 5 << 16 | OP_FUNCTION, 1 << 16 | OP_FUNCTION_END
 # decorations, storage classes, builtins
 DEC_SPEC_ID, DEC_BLOCK, DEC_BUFFER_BLOCK, DEC_BUILTIN, DEC_LOCATION, DEC_BINDING, DEC_SET = 1, 2, 3, 11, 30, 33, 34
 SC_UNIFORM_CONSTANT, SC_INPUT, SC_UNIFORM, SC_OUTPUT, SC_FUNCTION, SC_PUSH_CONSTANT, SC_STORAGE_BUFFER = 0, 1, 2, 3, 7, 9, 12
@@ -35,12 +38,8 @@ CAPS = {1: 'Shader', 2: 'Geometry', 3: 'Tessellation', 25: 'ImageGatherExtended'
 
 def string_at(words, i):
     """A nul-terminated literal string starting at words[i] → (text, index of the word after it)"""
-    out = bytearray()
-    while i < len(words):
-        b = struct.pack('<I', words[i]); i += 1
-        if 0 in b: out += b[:b.index(0)]; break
-        out += b
-    return out.decode('utf-8', 'replace'), i
+    b = struct.pack('<%dI' % (len(words) - i), *words[i:]); n = b.find(0)
+    return (b.decode('utf-8', 'replace'), len(words)) if n < 0 else (b[:n].decode('utf-8', 'replace'), i + n // 4 + 1)
 
 
 def lit_string(text):
@@ -55,17 +54,20 @@ class Module:
         w = list(struct.unpack('<%dI' % (len(data) // 4), data))
         if w[0] != MAGIC: raise ValueError('not a SPIR-V module (magic)')
         self.header, self.ins, i = w[:5], [], 5
-        while i < len(w):
-            n = w[i] >> 16
-            if not n or i + n > len(w): raise ValueError('malformed SPIR-V instruction at word %d' % i)
-            self.ins.append(w[i:i + n]); i += n
+        add, end = self.ins.append, len(w)
+        while i < end:
+            j = i + (w[i] >> 16)
+            if j == i or j > end: raise ValueError('malformed SPIR-V instruction at word %d' % i)
+            add(w[i:j]); i = j
         self.index()
 
     def index(self):
         self.names, self.decos, self.types, self.consts, self.vars, self.caps, self.exts = {}, {}, {}, {}, {}, [], []
         self.entry = None; self.modes = []
-        for x in self.ins:
+        k = 0
+        for k, x in enumerate(self.ins):   # the declarations; after the first OpFunction only the functions' own variables are left to find
             op = x[0] & 0xffff
+            if op == OP_FUNCTION: break
             if op == OP_NAME: self.names[x[1]] = string_at(x, 2)[0]
             elif op == OP_DECORATE: self.decos.setdefault(x[1], {})[x[2]] = x[3:]
             elif op == OP_CAPABILITY: self.caps.append(x[1])
@@ -75,9 +77,27 @@ class Module:
             elif 19 <= op <= 39: self.types[x[1]] = x
             elif op == OP_CONSTANT: self.consts[x[2]] = (x[1], x[3:])
             elif op == OP_VARIABLE and len(x) >= 4: self.vars[x[2]] = (x[1], x[3])
+        self.vars.update([(x[2], (x[1], x[3])) for x in self.ins[k:] if x[0] in VARIABLE_HEADS])
 
     def data(self):
-        return struct.pack('<%dI' % (5 + sum(len(x) for x in self.ins)), *self.header, *(v for x in self.ins for v in x))
+        w = array.array('I', self.header); w.extend(itertools.chain.from_iterable(self.ins))
+        if sys.byteorder != 'little': w.byteswap()
+        return w.tobytes()
+
+    def opcodes(self):
+        """The opcodes the module uses: most rewrites need one that few shaders have, and this asks for all of them in one pass at C speed"""
+        return {h & 0xffff for h in set(map(operator.itemgetter(0), self.ins))}
+
+    def first_function(self):
+        """The index in ins of the first function: everything before it is declarations (names, decorations, types, constants, global variables)"""
+        return next((k for k, x in enumerate(self.ins) if x[0] & 0xffff == OP_FUNCTION), len(self.ins))
+
+    def function_ranges(self):
+        """[(index of OpFunction, index of its OpFunctionEnd)] in order (the first words searched at C speed)"""
+        heads, out, k = list(map(operator.itemgetter(0), self.ins)), [], 0
+        for _ in range(heads.count(FUNCTION_HEAD)):
+            a = heads.index(FUNCTION_HEAD, k); k = heads.index(FUNCTION_END_HEAD, a); out.append((a, k))
+        return out
 
     def new_id(self):
         i = self.header[3]; self.header[3] += 1; return i
@@ -164,9 +184,12 @@ class Module:
 
     def set_binding(self, vid, s, b):
         for x in self.ins:
-            if x[0] & 0xffff == OP_DECORATE and x[1] == vid:
-                if x[2] == DEC_SET: x[3] = s
-                elif x[2] == DEC_BINDING: x[3] = b
+            op = x[0] & 0xffff
+            if op == OP_DECORATE:
+                if x[1] == vid:
+                    if x[2] == DEC_SET: x[3] = s
+                    elif x[2] == DEC_BINDING: x[3] = b
+            elif op == OP_FUNCTION: break   # (decorations come before the first function)
         d = self.decos.setdefault(vid, {})
         if DEC_SET not in d:   # a resource without a set decoration is in set 0: give it its set explicitly
             at = next(k for k, y in enumerate(self.ins) if y[0] & 0xffff == OP_DECORATE and y[1] == vid)
@@ -197,8 +220,19 @@ class Module:
     def entry_function(self): return self.entry[2]
 
     def function_range(self, fid):   # (index of OpFunction, index of OpFunctionEnd)
-        a = next(k for k, x in enumerate(self.ins) if x[0] & 0xffff == OP_FUNCTION and x[2] == fid)
-        return a, next(k for k in range(a, len(self.ins)) if self.ins[k][0] & 0xffff == OP_FUNCTION_END)
+        for a, e in self.function_ranges():
+            if self.ins[a][2] == fid: return a, e
+        raise ValueError(f'no function {fid}')
+
+    def uses_of(self, ids):
+        """uses() of the ids in the set ids alone, as instructions: a rewrite may insert and remove others while it holds them. (One disjointness test an instruction:
+        the map of every id was most of row_fetch_buffers' time)"""
+        u, apart = {}, ids.isdisjoint
+        for x in self.ins:
+            if apart(x): continue
+            for v in x[1:]:
+                if v in ids: u.setdefault(v, []).append(x)
+        return u
 
     def uses(self):
         """id → [instruction indices that take it as an operand] (operand positions are not decoded: a literal equal to an id counts too, which only widens the search)"""
@@ -642,10 +676,10 @@ def gl_depth(m, spec_id):
     return n > 0
 
 
-def value_uses(m):
-    """id → [(instruction, operand position)] for the instructions of function bodies whose operands are ids at known positions"""
+def value_uses(m, only=None):
+    """id → [(instruction, operand position)] for the instructions of function bodies whose operands are ids at known positions (only: a set, for those ids alone)"""
     u = {}
-    for x in m.ins:
+    for x in m.ins if only is None else [x for x in m.ins if not only.isdisjoint(x)]:
         op = x[0] & 0xffff
         if op in (OP_LOAD,): ids = [(3, x[3])]
         elif op == OP_STORE: ids = [(1, x[1]), (2, x[2])]
@@ -661,7 +695,18 @@ def value_uses(m):
 def integer_only_inputs(m):
     """Vertex inputs declared float that the shader only uses as integer bits (dmsh_build.py int_inputs, here on the SPIR-V): every value loaded from the input, whole or
     by component, is only bit-cast to an integer type, copied, or stored to a function variable whose loads are such values in turn. → {location: 'uint'}"""
-    u = value_uses(m)
+    inputs = {var for var, t in m.io(SC_INPUT).values() if not m.int_type(m.scalar_of(t))}
+    if not inputs: return {}
+    # the ids the walk below can ask about: the inputs, the pointers into them, their values, copies and components, and the locals those are stored to
+    follow = [x for x in m.ins if x[0] & 0xffff in (OP_LOAD, OP_STORE, OP_ACCESS_CHAIN, OP_IN_BOUNDS_ACCESS_CHAIN, OP_COPY_OBJECT, OP_COMPOSITE_EXTRACT)]
+    ids, n = set(inputs), 0
+    while len(ids) != n:   # (again while a pass adds one: a local's load can stand before the store that makes it one of these)
+        n = len(ids)
+        for x in follow:
+            if x[0] & 0xffff == OP_STORE:
+                if x[2] in ids: ids.add(x[1])
+            elif x[3] in ids: ids.add(x[2])
+    u = value_uses(m, ids)
     def int_bits(val, seen):
         if val in seen: return True
         seen.add(val)
@@ -700,19 +745,14 @@ def integer_only_inputs(m):
 
 def int_outputs(m):
     """Colour outputs (fragment Output locations) some store writes from integer bits (a bit cast of an integer value, whole or through an access chain)"""
-    u = value_uses(m); defs = {}
+    at = {var: loc for loc, (var, _) in m.io(SC_OUTPUT).items()}   # output variable, or a pointer into one → its location
+    outs = set(at); casts, stores = set(), []
     for x in m.ins:
-        d = defined_id(x)
-        if d is not None: defs[d] = x
-    found = set()
-    for loc, (var, _) in m.io(SC_OUTPUT).items():
-        ptrs = [var] + [x[2] for x, p in u.get(var, []) if x[0] & 0xffff in (OP_ACCESS_CHAIN, OP_IN_BOUNDS_ACCESS_CHAIN) and p == 3]
-        for ptr in ptrs:
-            for x, p in u.get(ptr, []):
-                if x[0] & 0xffff == OP_STORE and p == 1:
-                    d = defs.get(x[2])
-                    if d and d[0] & 0xffff == OP_BITCAST: found.add(loc)   # the translator bit-casts only between integers and floats
-    return found
+        op = x[0] & 0xffff
+        if op == OP_BITCAST: casts.add(x[2])   # the translator bit-casts only between integers and floats
+        elif op == OP_STORE: stores.append(x)
+        elif op in (OP_ACCESS_CHAIN, OP_IN_BOUNDS_ACCESS_CHAIN) and x[3] in outs: at[x[2]] = at[x[3]]
+    return {at[x[1]] for x in stores if x[1] in at and x[2] in casts}
 
 
 def functions_named(m):
@@ -738,8 +778,8 @@ INTERLOCK_OPS, INTERLOCK_MODES = {5364, 5365}, {5366, 5367, 5368, 5369, 5370, 53
 
 
 def subgroup_used(m):
-    return any(x[0] & 0xffff in SUBGROUP_OPS for x in m.ins) or any(d.get(DEC_BUILTIN, [None])[0] in SUBGROUP_BUILTINS for d in m.decos.values()) or \
-        any(x[0] & 0xffff == OP_MEMBER_DECORATE and x[3] == DEC_BUILTIN and x[4] in SUBGROUP_BUILTINS for x in m.ins)
+    return not SUBGROUP_OPS.isdisjoint(m.opcodes()) or any(d.get(DEC_BUILTIN, [None])[0] in SUBGROUP_BUILTINS for d in m.decos.values()) or \
+        any(x[0] & 0xffff == OP_MEMBER_DECORATE and x[3] == DEC_BUILTIN and x[4] in SUBGROUP_BUILTINS for x in m.ins[:m.first_function()])
 
 
 def wide_image_atomics(m):
@@ -819,18 +859,19 @@ def strip_unused_caps(m):
     only for what it uses: Float64 without a 64-bit float type (the phone has no shaderFloat64; a shader that used doubles was already lowered, Program.cs softfloat64), fragment shader
     interlock without an interlock instruction (with its extension and modes), the subgroup capabilities without a subgroup instruction or builtin. → names of those dropped"""
     drop = set()
-    if not any(x[0] & 0xffff == OP_TYPE_FLOAT and x[2] == 64 for x in m.ins): drop.add(CAP_FLOAT64)
-    if not any(x[0] & 0xffff in INTERLOCK_OPS for x in m.ins): drop |= CAP_INTERLOCK
+    fn = m.first_function()
+    if not any(x[0] & 0xffff == OP_TYPE_FLOAT and x[2] == 64 for x in m.ins[:fn]): drop.add(CAP_FLOAT64)
+    if INTERLOCK_OPS.isdisjoint(m.opcodes()): drop |= CAP_INTERLOCK
     if not subgroup_used(m): drop |= CAP_SUBGROUP
     drop &= set(m.caps)
     keep = []
-    for x in m.ins:
+    for x in m.ins[:fn]:
         op = x[0] & 0xffff
         if op == OP_CAPABILITY and x[1] in drop: continue
         if op == OP_EXTENSION and drop & CAP_INTERLOCK and string_at(x, 1)[0] == 'SPV_EXT_fragment_shader_interlock': continue
         if op == OP_EXECUTION_MODE and drop & CAP_INTERLOCK and x[2] in INTERLOCK_MODES: continue
         keep.append(x)
-    m.ins = keep; m.index()
+    m.ins[:fn] = keep; m.index()
     return sorted(CAPS.get(c, str(c)) for c in drop)
 
 
@@ -1160,16 +1201,17 @@ def alpha_test(m, spec_id):
     zero = m.add_const(i32, 0)
     fconst = {n: m.add_const(u32, n) for n in [1] + list(ALPHA_CMP)}
     spec = m.new_id(); m._insert_decl([4 << 16 | OP_SPEC_CONSTANT, u32, spec, 0])
-    t_ = next((x[2] for x in m.ins if x[0] & 0xffff == OP_CONSTANT_TRUE and x[1] == boolean), None)
+    decl = m.ins[:m.first_function()]
+    t_ = next((x[2] for x in decl if x[0] & 0xffff == OP_CONSTANT_TRUE and x[1] == boolean), None)
     if t_ is None: t_ = m.new_id(); m._insert_decl([3 << 16 | OP_CONSTANT_TRUE, boolean, t_])
-    f_ = next((x[2] for x in m.ins if x[0] & 0xffff == OP_CONSTANT_FALSE and x[1] == boolean), None)
+    f_ = next((x[2] for x in decl if x[0] & 0xffff == OP_CONSTANT_FALSE and x[1] == boolean), None)
     if f_ is None: f_ = m.new_id(); m._insert_decl([3 << 16 | OP_CONSTANT_FALSE, boolean, f_])
     at = next(k for k, y in enumerate(m.ins) if y[0] & 0xffff == OP_DECORATE)
     m.ins.insert(at, [4 << 16 | OP_DECORATE, spec, DEC_SPEC_ID, spec_id])
     name = lit_string('dm_alpha_func'); m.ins.insert(next(k for k, y in enumerate(m.ins) if y[0] & 0xffff in (OP_NAME, OP_DECORATE)), [(2 + len(name)) << 16 | OP_NAME, spec, *name])
     vt = t; a, e = m.function_range(m.entry_function()); out, n = [], 0
-    for k, x in enumerate(m.ins):
-        if a < k < e and x[0] & 0xffff == OP_RETURN:
+    for x in m.ins[a:e]:
+        if x[0] & 0xffff == OP_RETURN:
             col, al, pw, rw, ref = (m.new_id() for _ in range(5))
             out += [[4 << 16 | OP_LOAD, vt, col, c0], [5 << 16 | OP_COMPOSITE_EXTRACT, f32, al, col, 3],
                     [5 << 16 | OP_ACCESS_CHAIN, pu, pw, sb, zero], [4 << 16 | OP_LOAD, u32, rw, pw], [4 << 16 | OP_BITCAST, f32, ref, rw]]
@@ -1185,7 +1227,7 @@ def alpha_test(m, spec_id):
                     [2 << 16 | OP_LABEL, kill], [1 << 16 | OP_KILL], [2 << 16 | OP_LABEL, ok]]
             n += 1
         out.append(x)
-    m.ins = out; m.index()
+    m.ins[a:e] = out; m.index()
     return n > 0
 
 
@@ -1414,10 +1456,14 @@ def simplify_helpers(m):
     docs/reference/shaders.md, Global memory at an address loaded from memory; the cut came back once with a merge, A search cut that came back). The helpers' own fast
     paths (the entry chosen last, the 2 MiB chunk's hint) are what make most lookups short now. The inPool branch goes only when it is the branch around the access
     (the physical pointer inside its true block): the helpers since a319e773 open with the last-entry and hint branches, whose blocks hold no access, so they keep
-    every branch"""
+    every branch. → whether the module changed"""
     ent = m.entry_function()
-    ro_fns = {}
-    for f in [x[2] for x in m.ins if x[0] & 0xffff == OP_FUNCTION and x[2] != ent]:
+    ro_fns, changed, todo = {}, False, []
+    for a, e in m.function_ranges():   # only a raw helper or a function with a Function pointer parameter can change
+        f = m.ins[a][2]
+        if f != ent and (any(m.op(t) == OP_TYPE_POINTER and m.types[t][2] == SC_FUNCTION for t in m.types[m.ins[a][4]][3:])
+                         or any(x[0] & 0xffff == OP_CONVERT_U_TO_PTR for x in m.ins[a:e])): todo.append(f)
+    for f in todo:
         a, e = m.function_range(f)
         body = m.ins[a:e + 1]
         raw = any(x[0] & 0xffff == OP_CONVERT_U_TO_PTR for x in body)
@@ -1430,7 +1476,7 @@ def simplify_helpers(m):
                 km = next((i for i in range(ksel + 2, len(body)) if (body[i][0] & 0xffff) == OP_LABEL and body[i][1] == mlbl), None)
                 if km is not None:
                     gone = {y[2] for y in body[k0 + 1:km + 1] if len(y) > 2 and (y[0] & 0xffff) not in NO_RESULT_OPS} | {y[1] for y in body[k0 + 1:km + 1] if y[0] & 0xffff == OP_LABEL}
-                    del body[k0 + 1:km + 1]
+                    del body[k0 + 1:km + 1]; changed = True
                     m.ins[a:e + 1] = body
                     m.ins = [y for y in m.ins if not (y[0] & 0xffff in (OP_NAME, OP_DECORATE) and y[1] in gone)]
                     a, e = m.function_range(f); body = m.ins[a:e + 1]
@@ -1443,6 +1489,7 @@ def simplify_helpers(m):
             km_lbl = next((i for i in range(ksel + 2, len(body)) if (body[i][0] & 0xffff) == OP_LABEL and body[i][1] == merge_lbl), None)
             around = km_lbl is not None and any(body[i][0] & 0xffff == OP_CONVERT_U_TO_PTR for i in range(kbr, km_lbl))   # the branch guards the access
             if around and km_lbl + 1 < len(body) and (body[km_lbl + 1][0] & 0xffff) in (OP_RETURN, OP_RETURN_VALUE) and gmem_sink(m, body, cond):
+                changed = True
                 km_lbl = next(i for i in range(ksel + 2, len(body)) if (body[i][0] & 0xffff) == OP_LABEL and body[i][1] == merge_lbl)
                 a, e = m.function_range(f)   # (constants were declared before the functions)
                 ret_true = body[km_lbl - 1]
@@ -1478,7 +1525,7 @@ def simplify_helpers(m):
         if not params: continue
         p_ids = {pid for _, _, pid in params}
         bad = set()
-        for x in body[k:]:
+        for x in [x for x in body[k:] if not p_ids.isdisjoint(x)]:
             op = x[0] & 0xffff
             if op == OP_LOAD and len(x) == 4 and x[3] in p_ids: continue
             for w in x[1:]:
@@ -1492,7 +1539,9 @@ def simplify_helpers(m):
         if not ro: continue
         ro_pid = {pid: vty for pid, vty in ro.values()}
         remap, out = {}, []
+        apart = (ro_pid.keys() | {x[2] for x in body if x[0] == LOAD_HEAD and x[3] in ro_pid}).isdisjoint
         for x in body:
+            if apart(x): out.append(x); continue
             op = x[0] & 0xffff
             if op == OP_LOAD and len(x) == 4 and x[3] in ro_pid:
                 remap[x[2]] = x[3]; continue
@@ -1504,17 +1553,19 @@ def simplify_helpers(m):
         m.ins[a:e + 1] = body
         ro_fns[f] = ro
     if ro_fns:
-        out = []
-        for x in m.ins:
-            if (x[0] & 0xffff) == OP_FUNCTION_CALL and x[3] in ro_fns:
-                x = list(x)
-                for idx, (_, vty) in ro_fns[x[3]].items():
-                    r = m.new_id()
-                    out.append([4 << 16 | OP_LOAD, vty, r, x[4 + idx]])
-                    x[4 + idx] = r
+        out, done = [], 0
+        for k in [k for k, x in enumerate(m.ins) if x[0] & 0xffff == OP_FUNCTION_CALL and x[3] in ro_fns]:
+            out += m.ins[done:k]; done = k + 1
+            x = list(m.ins[k])
+            for idx, (_, vty) in ro_fns[x[3]].items():
+                r = m.new_id()
+                out.append([4 << 16 | OP_LOAD, vty, r, x[4 + idx]])
+                x[4 + idx] = r
             out.append(x)
-        m.ins = out
+        m.ins = out + m.ins[done:]
+    if not changed and not ro_fns: return False
     m.index()
+    return True
 
 
 OP_INOT_EQUAL, OP_PHI, LOOP_DONT_UNROLL = 171, 245, 0x2
@@ -1529,6 +1580,7 @@ def loop_pool_search(m):
     ent = m.entry_function()
     i32b = m.find_type(OP_TYPE_BOOL)
     done = 0
+    if OP_CONVERT_U_TO_PTR not in m.opcodes(): return 0
     for f in [x[2] for x in m.ins if x[0] & 0xffff == OP_FUNCTION and x[2] != ent]:
         a, e = m.function_range(f)
         body = m.ins[a:e + 1]
@@ -1904,6 +1956,13 @@ def _clone_remap(x, remap):   # _remap_operands, with the literals of a function
     for i, v in keep: x[i] = v
 
 
+_BLOCK_ENDS = set(range(246, 248)) | set(range(249, 256))   # the merges, the branches, OpKill, the returns, OpUnreachable
+
+
+class _Same(dict):   # an id without an entry stands for itself
+    def __missing__(self, k): return k
+
+
 def direct_raw_loads(m, tables, runs):
     """A vertex shader whose main is one straight block and whose raw global memory loads all take their address from pointers the game keeps in a storage buffer
     (pointer + offset: a light-probe grid read per vertex, Ocarina of Time's models), rewritten so that the vertex path has no pool table lookup left:
@@ -1930,8 +1989,20 @@ def direct_raw_loads(m, tables, runs):
     ent = m.entry_function()
     a, b = m.function_range(ent)
     if m.ins[a + 1][0] & 0xffff != OP_LABEL or m.ins[b - 1][0] & 0xffff != OP_RETURN: return 0
-    body = m.ins[a + 2:b - 1]
-    if any(x[0] & 0xffff in _DIRECT_BREAKERS for x in body): return 0
+    body = m.ins[a + 2:b - 1]; first = a + 2
+    gather = any(x[0] & 0xffff in _DIRECT_BREAKERS for x in body)   # main has variables or branches: only its first block's loads (below)
+    if gather:
+        while m.ins[first][0] & 0xffff == OP_VARIABLE: first += 1
+        stop = next(k for k in range(first, b) if m.ins[k][0] & 0xffff in _BLOCK_ENDS)
+        body = m.ins[first:stop]
+        if any(x[0] & 0xffff in _RUN_BREAKERS for x in body): return 0
+        # a load of a variable of main's own that this block has stored whole gives the value stored
+        ptr_ops = {OP_ACCESS_CHAIN, OP_IN_BOUNDS_ACCESS_CHAIN, OP_FUNCTION_CALL, OP_EXT_INST, OP_COPY_OBJECT, OP_SELECT, OP_PHI}
+        taken = {v for x in m.ins[a:b] if x[0] & 0xffff in ptr_ops for v in x[5 if x[0] & 0xffff == OP_EXT_INST else 3:] if v in m.vars}; held = {}
+        for k, x in enumerate(body):
+            op = x[0] & 0xffff
+            if op == OP_STORE and m.vars.get(x[1], (0, None))[1] == SC_FUNCTION and x[1] not in taken: held[x[1]] = x[2]
+            elif op == OP_LOAD and x[3] in held: body[k] = [4 << 16 | OP_COPY_OBJECT, x[1], x[2], held[x[3]]]
     u32 = m.find_type(OP_TYPE_INT, 32, 0)
     kind = dict(runs)   # callee → (words of a run, or 0 for the wide load; the helper's facts)
     for f in [x[2] for x in m.ins if x[0] & 0xffff == OP_FUNCTION]:
@@ -1957,7 +2028,22 @@ def direct_raw_loads(m, tables, runs):
         return any(s == (v, idx[:len(s[1])]) for s in stored) or n > 0 and all(written(v, idx + (k,)) for k in range(n))
     # main may run twice, and every call is a raw load
     sites, stored, wide_seen, wload = [], [], set(), {}
-    for x in body:
+    if gather:
+        # A main with variables or branches runs once: the first block's loads are made together, and where a check fails the helpers' calls give their values instead.
+        # late: what must stay after the loads (what reads their values, and every access to a variable of the shader's own, in its order). An address among it: refused
+        late, late_ids = set(), set()
+        for k, x in enumerate(body):
+            op = x[0] & 0xffff
+            if op == OP_FUNCTION_CALL:
+                if x[3] not in kind or len(x) != 6 or not kind[x[3]][0] or strip(x[4]) in late_ids or strip(x[5]) in late_ids: return 0
+                sites.append(x); late_ids.add(x[2]); continue
+            if op == OP_STORE and m.vars.get(path(x[1])[0], (0, None))[1] not in (SC_OUTPUT, SC_PRIVATE, SC_FUNCTION): return 0
+            own = op == OP_STORE or op == OP_LOAD and m.vars.get(path(x[3])[0], (0, None))[1] in (SC_OUTPUT, SC_PRIVATE, SC_FUNCTION)
+            if own or any(v in late_ids for v in x[1:]):   # (a literal equal to such an id only keeps an instruction late)
+                late.add(k)
+                if op not in NO_RESULT_OPS: late_ids.add(x[2])
+        if len(sites) < GMEM_CACHE_MIN_CALLS: return 0
+    for x in () if gather else body:
         op = x[0] & 0xffff
         if op == OP_FUNCTION_CALL:
             if x[3] not in kind or len(x) != 6: return 0
@@ -2029,6 +2115,48 @@ def direct_raw_loads(m, tables, runs):
         cs = [c for _, c in mem]
         if len(mem) > 1 and len(set(cs)) == len(cs) and (max(cs) - min(cs)) * rk[3] + 16 <= GMEM_DIRECT_SPAN:
             for r, c in mem: member[r] = (rk, c, min(cs), max(cs))
+    # Blocks: runs of words at pointer + X + constants for one X (the rows of a bone's matrix: The Witcher 3 reads 60 to 124 words a vertex one by one, 4 bones of
+    # 64 bytes). The address must be exactly the chain of 32-bit additions the translator writes, each carry into the high word. A constant added to X itself (before
+    # the pointer) is taken out of the 32-bit sum, so the check also asks that X plus the largest of them does not wrap. One check of the block's first and last byte
+    # serves all its loads, and they are read in rows of up to four words
+    def carry(v, lo, l1):   # v = lo < l1 ? 1 : 0, where lo = l1 + t (either addend serves)
+        x = defs.get(strip(v))
+        if x is None or x[0] & 0xffff != OP_SELECT or cint(x[4]) != 1 or cint(x[5]) != 0: return False
+        c = defs.get(x[3]); return c is not None and c[0] & 0xffff == OP_ULESS_THAN and strip(c[3]) == lo and strip(c[4]) in l1
+    def chain(lo, hi, bk, depth=6):   # → the terms added to the pointer, or None
+        lo, hi = strip(lo), strip(hi)
+        if (lo, hi) == bk: return []
+        x, y = defs.get(lo), defs.get(hi)
+        if not depth or x is None or y is None or x[0] & 0xffff != OP_IADD or y[0] & 0xffff != OP_IADD: return None
+        for l1, t in ((x[3], x[4]), (x[4], x[3])):
+            for h1, k in ((y[3], y[4]), (y[4], y[3])):
+                if carry(k, lo, (strip(l1), strip(t))):
+                    r = chain(l1, h1, bk, depth - 1)
+                    if r is not None: return r + [t]
+        return None
+    def spot(x, bk):   # → (X, the constant inside the 32-bit sum, the constants after it)
+        t = chain(x[4], x[5], bk)
+        if t is None: return None
+        X, ci, co = None, 0, 0
+        for v in t:
+            c = cint(strip(v)) if cint(v) is None else cint(v)
+            if c is not None: co += c; continue
+            if X is not None: return None
+            X = strip(v); d = defs.get(X)
+            if d is not None and d[0] & 0xffff == OP_IADD:
+                for p, q in ((d[3], d[4]), (d[4], d[3])):
+                    k = cint(strip(q)) if cint(q) is None else cint(q)
+                    if k is not None: X, ci = strip(p), k; break
+        return None if X is None or ci > GMEM_DIRECT_SPAN or co > GMEM_DIRECT_SPAN else (X, ci, co)
+    blocks, bmember = {}, {}
+    for x in sites:
+        n = kind[x[3]][0]; r = n and spot(x, base[x[2]])
+        if r: blocks.setdefault((base[x[2]], r[0]), []).append((x[2], r[1], r[1] + r[2], n))
+    for bkx, mem in blocks.items():
+        lo, hi = min(o for _, _, o, _ in mem), max(o + 4 * n for _, _, o, n in mem)
+        if len(mem) > 1 and hi - lo <= GMEM_DIRECT_SPAN and all((o - lo) % 4 == 0 for _, _, o, _ in mem):
+            for r, _, o, _ in mem: bmember[r] = (bkx, o)
+            blocks[bkx] = (lo, hi, max(ci for _, ci, _, _ in mem), sorted({(o - lo) // 4 + k for _, _, o, n in mem for k in range(n)}))
     # ---- the module fits: the straight copy of main with direct loads, then the original under `if (!ok)`
     M32 = 0xffffffff
     h0 = kind[sites[0][3]][1]; table, tptr, ity = h0['table'], h0['tptr'], h0['ity']
@@ -2063,7 +2191,7 @@ def direct_raw_loads(m, tables, runs):
         cut = lt64(nlo, nhi, r[2], r[3])
         r[2], r[3] = sel(cut, nlo, r[2]), sel(cut, nhi, r[3])
         return r
-    remap, rows, index, cur = {}, {}, {}, [m.ins[a + 1][1]]   # cur: the label of the block the copy is in
+    remap, rows, index, cur = _Same() if gather else {}, {}, {}, [m.ins[a + 1][1]]   # cur: the label of the block the copy is in
     def find_entry(bk):
         blo, bhi = remap[bk[0]], remap[bk[1]]
         en, found = U(0), None
@@ -2096,8 +2224,9 @@ def direct_raw_loads(m, tables, runs):
         new.extend([[2 << 16 | OP_BRANCH, merge], [2 << 16 | OP_LABEL, merge]])
         i = m.new_id(); new.append([7 << 16 | OP_PHI, u32, i, en, cur[0], j, merge2]); cur[0] = merge
         index[bk] = i; rows[bk] = row(i)
-    ok, sink, words, rbase = None, None, {}, {}
-    for x in body:
+    ok, sink, words, rbase, bwords = None, None, {}, {}, {}
+    if gather: new.extend(x for k, x in enumerate(body) if k not in late and x[0] & 0xffff != OP_FUNCTION_CALL)
+    for x in sites if gather else body:
         op = x[0] & 0xffff
         if op == OP_LOAD and x[2] in wload:
             remap[x[2]] = words[wload[x[2]][0]][wload[x[2]][1]]; continue
@@ -2109,6 +2238,27 @@ def direct_raw_loads(m, tables, runs):
         if sink is None: sink = (tab(U(0), 6), tab(U(0), 7))
         if bk not in rows: find_entry(bk)
         slo, shi, elo, ehi, dlo, dhi = rows[bk]
+        if x[2] in bmember:
+            bkx, o = bmember[x[2]]; cmin, cend, cwrap, used = blocks[bkx]
+            if bkx not in bwords:   # the block's check and its rows, at its first load
+                span = cend - cmin; xc = (lambda i: cast(remap.get(i, i), defs[i][1], u32) if i in defs else i)(bkx[1])
+                a0 = add64(remap[bk[0]], remap[bk[1]], xc, U(0))
+                if cmin: a0 = add64(*a0, U(cmin), U(0))
+                al = add64(*a0, U(span - 1), U(0))
+                inside = AND(le64(*a0, *al), AND(le64(slo, shi, *a0), lt64(*al, elo, ehi)))
+                if cwrap: inside = AND(inside, e(OP_ULESS_THAN_EQUAL, bty, xc, U(M32 - cwrap)))
+                dev = add64(*a0, dlo, dhi)
+                inside = AND(inside, e(OP_ULESS_THAN_EQUAL, bty, dev[0], U(M32 - span)))   # the rows' device addresses then differ in the low word only
+                ok = inside if ok is None else AND(ok, inside)
+                plo, phi = sel(inside, dev[0], sink[0]), sel(inside, dev[1], sink[1]); bw = bwords[bkx] = {}
+                for g in sorted({w >> 2 for w in used}):
+                    ws = [w & 3 for w in used if w >> 2 == g]; f, cnt = min(ws), max(ws) - min(ws) + 1; at = 16 * g + 4 * f
+                    ty = u32 if cnt == 1 else m.add_type(OP_TYPE_VECTOR, u32, cnt)
+                    q = e(OP_CONVERT_U_TO_PTR, m.add_type(OP_TYPE_POINTER, SC_PHYSICAL_STORAGE_BUFFER, ty), e(OP_BITCAST, u64, e(OP_COMPOSITE_CONSTRUCT, v2, e(OP_IADD, u32, plo, U(at)) if at else plo, phi)))
+                    v = e(OP_LOAD, ty, q, 2, 4)   # Aligned 4
+                    for w in ws: bw[4 * g + w] = v if cnt == 1 else e(OP_COMPOSITE_EXTRACT, u32, v, w - f)
+            w0 = (o - cmin) // 4
+            remap[x[2]] = e(OP_COMPOSITE_CONSTRUCT, x[1], *[bwords[bkx][w0 + k] for k in range(n)], *[U(0)] * (4 - n)); continue
         if x[2] in member:
             rk, c, cmin, cmax = member[x[2]]; X, sc, pair = rk[2:]
             inside = None
@@ -2141,6 +2291,16 @@ def direct_raw_loads(m, tables, runs):
             remap[x[2]] = cast(w[0], u32, x[1]); words[h['words']] = w[1:]
     slow, end = m.new_id(), m.new_id()
     new.extend([[3 << 16 | OP_SELECTION_MERGE, end, 0], [4 << 16 | OP_BRANCH_CONDITIONAL, ok, end, slow], [2 << 16 | OP_LABEL, slow]])
+    if gather:
+        calls = [[*x[:2], m.new_id(), *x[3:]] for x in sites]
+        new += calls + [[2 << 16 | OP_BRANCH, end], [2 << 16 | OP_LABEL, end]]
+        new += [[7 << 16 | OP_PHI, x[1], x[2], remap[x[2]], cur[0], y[2], slow] for x, y in zip(sites, calls)] + [x for k, x in enumerate(body) if k in late]
+        shift, entry = m.function_range(ent)[0] - a, m.ins[m.function_range(ent)[0] + 1][1]   # (the declarations added moved it)
+        first, stop, b = first + shift, stop + shift, m.function_range(ent)[1]
+        for x in m.ins[stop:b]:   # the first block's successors now come from the block after the loads
+            if x[0] & 0xffff == OP_PHI: x[4::2] = [end if v == entry else v for v in x[4::2]]
+        m.ins[first:stop] = new; m.index()
+        return len(sites)
     a, b = m.function_range(ent)   # (the declarations added moved it)
     m.ins[a + 2:b - 1] = new + body + [[2 << 16 | OP_BRANCH, end], [2 << 16 | OP_LABEL, end]]
     deco = [[x[0], remap[x[1]], *x[2:]] for x in m.ins[:a] if x[0] & 0xffff == OP_DECORATE and x[1] in remap]   # the copy's values decorated as the original's
@@ -2154,6 +2314,7 @@ def direct_raw_loads(m, tables, runs):
 def lower_image_offsets(m):
     """Lower dynamic Offset operands on OpImageFetch instructions to explicit coordinate addition (OpIAdd),
     satisfying Vulkan 1.3 SPIR-V VUID-RuntimeSpirv-Offset-10213."""
+    if 95 not in m.opcodes() or not any(x[0] & 0xffff == 95 and len(x) >= 6 and x[5] & 0x10 for x in m.ins): return lower_sample_offsets(m)
     type_of = {}
     for x in m.ins:
         if len(x) >= 3 and x[1] in m.types:
@@ -2231,7 +2392,7 @@ def lower_sample_offsets(m):
     a constant on the only path that samples. → whether a sample was changed"""
     OPS = {87: 5, 88: 5, 89: 6, 90: 6}   # opcode → the index of its image operands mask
     def todo_list(): return [k for k, x in enumerate(m.ins) if (x[0] & 0xffff) in OPS and len(x) > OPS[x[0] & 0xffff] and x[OPS[x[0] & 0xffff]] & 0x10]
-    if not todo_list(): return False
+    if m.opcodes().isdisjoint(OPS) or not todo_list(): return False
     glsl = ensure_glsl(m)   # every declaration first: they move the instructions below them
     if 50 not in m.caps:   # ImageQuery
         at = max(k for k, x in enumerate(m.ins) if x[0] & 0xffff == OP_CAPABILITY)
@@ -2365,9 +2526,9 @@ def scale_identity(m):
     glsl = {x[1] for x in m.ins if x[0] & 0xffff == OP_EXT_INST_IMPORT and string_at(x, 2)[0] == 'GLSL.std.450'}
     ones = {c for c, (t, v) in m.consts.items() if m.op(t) == OP_TYPE_FLOAT and v == [0x3f800000]}
     helpers = set()
-    for k, x in enumerate(m.ins):
-        if x[0] & 0xffff != OP_FUNCTION or x[2] == m.entry_function(): continue
-        a, e = m.function_range(x[2])
+    for a, e in m.function_ranges():
+        x = m.ins[a]
+        if x[2] == m.entry_function(): continue
         body = m.ins[a:e + 1]
         params = [y[2] for y in body if y[0] & 0xffff == OP_FUNCTION_PARAMETER]
         ptype = [y[1] for y in body if y[0] & 0xffff == OP_FUNCTION_PARAMETER]
@@ -2411,65 +2572,89 @@ def promote_locals(m):
     and lowered helper arguments do not leave tens of thousands of Function variables for the driver's pre-SSA passes (nir_opt_copy_prop_vars)"""
     lower_image_offsets(m)
     simplify_helpers(m)
-    def _promote():
-        for f in [x[2] for x in m.ins if x[0] & 0xffff == OP_FUNCTION]:
-            while True:
-                a, e = m.function_range(f)
-                body = m.ins[a:e + 1]
-                blks = [x[1] for x in body if x[0] & 0xffff == OP_LABEL]
-                fvars = {x[2] for x in body if x[0] & 0xffff == OP_VARIABLE and len(x) == 4 and x[3] == SC_FUNCTION and x[2] not in m.decos}
-                if not fvars or not blks: break
-                preds = {b: set() for b in blks}
-                bad, stores, loads = set(), {}, {}
-                blk = None
-                for idx, x in enumerate(body):
-                    op = x[0] & 0xffff
-                    if op == OP_LABEL: blk = x[1]
-                    elif op == OP_BRANCH: preds[x[1]].add(blk)
-                    elif op == OP_BRANCH_CONDITIONAL: preds[x[2]].add(blk); preds[x[3]].add(blk)
-                    elif op == OP_SWITCH:
-                        preds[x[2]].add(blk)
-                        for t in x[4::2]: preds[t].add(blk)
-                    if op == OP_VARIABLE and x[2] in fvars: continue
-                    if op == OP_STORE and len(x) == 3 and x[1] in fvars and x[2] not in fvars:
-                        if x[1] in stores: bad.add(x[1])
-                        else: stores[x[1]] = (blk, idx, x[2])
-                        continue
-                    if op == OP_LOAD and len(x) == 4 and x[3] in fvars:
-                        loads.setdefault(x[3], []).append((blk, idx, x[2]))
-                        continue
-                    for w in x[1:]:
-                        if w in fvars: bad.add(w)
-                dominates = _dominance(blks, preds)
-                good, remap = set(), {}
-                for v in fvars - bad:
-                    ls = loads.get(v, [])
-                    if v not in stores:
-                        if not ls: good.add(v)
-                        continue
-                    sblk, sidx, val = stores[v]
-                    if all(dominates(sblk, lblk) and (lblk != sblk or lidx > sidx) for lblk, lidx, _ in ls):
-                        good.add(v)
-                        for _, _, lres in ls: remap[lres] = val
-                if not good: break
-                for k in list(remap):
-                    v = remap[k]
-                    while v in remap: v = remap[v]
-                    remap[k] = v
-                out = []
-                for x in body:
-                    op = x[0] & 0xffff
-                    if op == OP_VARIABLE and x[2] in good: continue
-                    if op == OP_STORE and len(x) == 3 and x[1] in good: continue
-                    if op == OP_LOAD and len(x) == 4 and x[3] in good: continue
-                    if remap: _remap_operands(x, remap)
-                    out.append(x)
-                m.ins[a:e + 1] = out
-                m.ins = [y for y in m.ins if not (y[0] & 0xffff in (OP_NAME, OP_DECORATE) and y[1] in good)]
-        m.index()
-    _promote()
+    _promote(m)
     simplify_helpers(m)
-    _promote()
+    _promote(m)
+
+
+def _promote(m):
+    """promote_locals' second half. One pass a function finds everything: a variable not promoted has a use of another kind, a second store or a load its store does not
+    dominate, and promoting others changes none of these (a promoted load's result becomes a stored value, and a value that is itself a variable is such a use)"""
+    removed = set()
+    # A function can only use its own locals. Editing backwards keeps the
+    # earlier ranges valid, and module-scope debug records can be removed once.
+    for a, e in reversed(m.function_ranges()):
+        body = m.ins[a:e + 1]
+        fvars = {x[2] for x in body if x[0] == LOCAL_HEAD and x[3] == SC_FUNCTION and x[2] not in m.decos}
+        if not fvars: continue
+        apart = fvars.isdisjoint
+        bad, stores, loads = set(), {}, {}
+        blk = None
+        for idx, x in [(k, x) for k, x in enumerate(body) if x[0] == LABEL_HEAD or not apart(x)]:   # (one test for most instructions)
+            head = x[0]
+            if head == LABEL_HEAD:
+                blk = x[1]
+                if apart(x): continue
+            if head & 0xffff == OP_VARIABLE and x[2] in fvars: continue
+            if head == STORE_HEAD and x[1] in fvars and x[2] not in fvars:
+                if x[1] in stores: bad.add(x[1])
+                else: stores[x[1]] = (blk, idx, x[2])
+                continue
+            if head == LOAD_HEAD and x[3] in fvars:
+                loads.setdefault(x[3], []).append((blk, idx, x[2]))
+                continue
+            for w in x[1:]:
+                if w in fvars: bad.add(w)
+        dominates = None
+        good, remap = set(), {}
+        for v in fvars - bad:
+            ls = loads.get(v, ())
+            if v not in stores:
+                if not ls: good.add(v)
+                continue
+            sblk, sidx, val = stores[v]
+            for lblk, lidx, _ in ls:
+                if lblk == sblk:
+                    if lidx < sidx: break
+                    continue
+                if dominates is None: dominates = _dominance(*_blocks(body))   # (only for a local that crosses blocks)
+                if not dominates(sblk, lblk): break
+            else:
+                good.add(v)
+                for _, _, lres in ls: remap[lres] = val
+        if not good: continue
+        for k in list(remap):
+            v = remap[k]
+            while v in remap: v = remap[v]
+            remap[k] = v
+        apart = (good | remap.keys()).isdisjoint
+        def stays(x):   # the variables, their stores and their loads go; the other instructions take the stored values
+            head = x[0]
+            if head & 0xffff == OP_VARIABLE and x[2] in good or head == STORE_HEAD and x[1] in good or head == LOAD_HEAD and x[3] in good: return False
+            _remap_operands(x, remap)
+            return True
+        m.ins[a:e + 1] = [x for x in body if apart(x) or stays(x)]
+        removed |= good
+    if removed:
+        fn = m.first_function()
+        m.ins[:fn] = [y for y in m.ins[:fn] if not (y[0] & 0xffff in (OP_NAME, OP_DECORATE) and y[1] in removed)]
+    m.index()
+
+
+def _blocks(body):
+    """(a function's block labels in order, {label: the labels of the blocks that branch to it})"""
+    blks = [x[1] for x in body if x[0] & 0xffff == OP_LABEL]
+    preds = {b: set() for b in blks}
+    blk = None
+    for x in body:
+        op = x[0] & 0xffff
+        if op == OP_LABEL: blk = x[1]
+        elif op == OP_BRANCH: preds[x[1]].add(blk)
+        elif op == OP_BRANCH_CONDITIONAL: preds[x[2]].add(blk); preds[x[3]].add(blk)
+        elif op == OP_SWITCH:
+            preds[x[2]].add(blk)
+            for t in x[4::2]: preds[t].add(blk)
+    return blks, preds
 
 
 def hmma_helper(m):

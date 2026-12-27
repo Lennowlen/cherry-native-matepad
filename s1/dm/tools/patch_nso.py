@@ -2398,6 +2398,8 @@ class _FsCtx:   # tracks whether a build's FRAME_STEP stubs read the frame-step 
     def state(self):
         self.used_state = 1
         return FS_STATE_OFF
+    def original(self):   # the image with the text as the file has it, before any cut or site: for a stub that finds its places by the code
+        return ORIG_TEXT + bytes(IMG[TEXT_END:]), TEXT_END
 if FS_STATE_OFF:   # the build's stubs (FRAME_STEP of its patch file)
     use_area(0); fs = _FsCtx()
     FRAME_STEP[BUILD_ID](fs); RENDER_SCALE = fs.render_scale; OOT_PATCHES = fs.oot_patches; LIMIT_STATE = fs.limit_only

@@ -538,15 +538,21 @@ def place(stage, binds, m):
         if e['kind'] in (abi.KIND_IMG, abi.KIND_IMG_UBO, abi.KIND_IMG_POOL) and m_writes(m, e['id']): e['flags'] |= VK['BF_RW']
 
 
-def m_atomic(m, vid):   # an image texel pointer on this image: its atomics
-    return any(x[0] & 0xffff == spv.OP_IMAGE_TEXEL_POINTER and x[3] == vid for x in m.ins) or \
-        any(x[0] & 0xffff == spv.OP_IMAGE_TEXEL_POINTER and x[3] in {y[2] for y in m.ins if y[0] & 0xffff in (spv.OP_ACCESS_CHAIN, spv.OP_IN_BOUNDS_ACCESS_CHAIN) and y[3] == vid} for x in m.ins)
+def m_elements(m, vid):   # the variable and its access chains (an array's elements)
+    chains = (spv.OP_ACCESS_CHAIN, spv.OP_IN_BOUNDS_ACCESS_CHAIN)
+    return {vid} | {y[2] for y in m.ins if y[0] & 0xffff in chains and y[3] == vid}
+
+
+def m_atomic(m, vid, vids=None):   # an image texel pointer on this image: its atomics
+    # 353: the access-chain set is built once. It was rebuilt for every instruction, O(n^2) a binding, a cost of every Prepare.
+    vids = vids or m_elements(m, vid)
+    return any(x[0] & 0xffff == spv.OP_IMAGE_TEXEL_POINTER and x[3] in vids for x in m.ins)
 
 
 def m_writes(m, vid):   # an OpImageWrite (99) of an image loaded from this variable, or an atomic on it
-    vids = {vid} | {y[2] for y in m.ins if y[0] & 0xffff in (spv.OP_ACCESS_CHAIN, spv.OP_IN_BOUNDS_ACCESS_CHAIN) and y[3] == vid}   # (an array's elements)
+    vids = m_elements(m, vid)
     loads = {x[2] for x in m.ins if x[0] & 0xffff == spv.OP_LOAD and x[3] in vids}
-    return any(x[0] & 0xffff == 99 and x[1] in loads for x in m.ins) or m_atomic(m, vid)
+    return any(x[0] & 0xffff == 99 and x[1] in loads for x in m.ins) or m_atomic(m, vid, vids)
 
 
 CAP_FLAGS = {'Float64': None, 'GeometryShaderPassthroughNV': 'F_NV_PASSTHROUGH', 'ShaderViewportMaskNV': 'F_NV_VIEWPORT', 'FragmentShaderPixelInterlockEXT': 'F_INTERLOCK',
@@ -605,7 +611,8 @@ XLATE_GATE = threading.Semaphore(XLATE_J)   # (a worker's is its QueueGate, belo
 
 
 def translate(jobs_list, w, tag):
-    jp = os.path.join(w, f'job_{tag}.json'); json.dump(jobs_list, open(jp, 'w'))
+    jp = os.path.join(w, f'job_{tag}.json')
+    with open(jp, 'w') as f: f.write(json.dumps(jobs_list))   # (json.dump writes the same text through the encoder's Python form, ten times slower)
     with XLATE_GATE:
         if XLATE_LIB: return XLATE_LIB([jp, w], os.path.join(w, f'log_{tag}.txt'))
         return subprocess.run([XLATE, jp, w], capture_output=True, text=True)
@@ -689,7 +696,7 @@ def finish(key, w, job, c1):
     if stage == 'ps':   # the variants of the same module (dmsh_abi_vk.h DMSH_VK_MOD_*)
         mods_, uint_mask = ps_variants(key, m)
         mods += mods_
-    if stage == 'cs':   # its subgroup shuffles through workgroup memory, for drivers without an arbitrary-index shuffle instruction (vk_android_spv.py shuffle_lds)
+    if stage == 'cs' and spv.OP_GROUP_NON_UNIFORM_SHUFFLE in m.opcodes():   # its subgroup shuffles through workgroup memory, for drivers without an arbitrary-index shuffle instruction (vk_android_spv.py shuffle_lds)
         x = spv.Module(m.data())
         if spv.shuffle_lds(x, VK['SHARED_MAX']): mods.append((VK['MOD_SHUFFLE_LDS'], x.data()))
     for variant, data in mods:
@@ -858,8 +865,46 @@ def write_library(results):
 GATHER_BIAS = 8
 
 
-ANSWERS = {'subgroup_size': VK['SUBGROUP_SIZE'], 'ssbo_align': VK['SSBO_ALIGN'], 'gs_passthrough': False, 'shared_max': VK['SHARED_MAX'], 'gather_bias': GATHER_BIAS}
-keys = NS['build_keys'](want, loc, PAIRS) if want else sorted(loc)
+def device_ssbo_align():
+    """The storage buffer alignment to build for: DMSH_VK_SSBO_ALIGN of dmsh_abi_vk.h, or what this phone's Vulkan driver asks for when that is more (the Maleoon 920: 256; the
+    host refuses a library built for less, and nothing is drawn). Asked of libvulkan.so on Android only: another machine builds for the default. The environment's
+    DMSH_VK_SSBO_ALIGN wins, and holds the answer for the worker processes. A driver that answers with the default or less leaves every module as it was"""
+    base = VK['SSBO_ALIGN']
+    if (e := os.environ.get('DMSH_VK_SSBO_ALIGN', '')).isdigit(): n = int(e)
+    else:
+        n = 0
+        if os.path.exists('/system/build.prop'):
+            try: n = _driver_ssbo_align()
+            except (OSError, AttributeError, ValueError) as x: print(f'storage buffer alignment of the device not known ({x}): {base}', flush=True)
+        os.environ['DMSH_VK_SSBO_ALIGN'] = str(max(n, base))
+    return n if n > base and n <= 256 and n & (n - 1) == 0 else base   # 256: the most Vulkan lets a device ask for
+
+
+def _driver_ssbo_align():
+    """The largest minStorageBufferOffsetAlignment of the Vulkan devices (0: none)"""
+    import ctypes as C
+    vk = C.CDLL('libvulkan.so'); inst = C.c_void_p(); n = C.c_uint32(0); worst = 0
+    for f in ('vkCreateInstance', 'vkEnumeratePhysicalDevices'): getattr(vk, f).restype = C.c_int32
+    class CreateInfo(C.Structure):   # VkInstanceCreateInfo
+        _fields_ = [('sType', C.c_uint32), ('pNext', C.c_void_p), ('flags', C.c_uint32), ('app', C.c_void_p), ('nl', C.c_uint32), ('layers', C.c_void_p), ('ne', C.c_uint32), ('exts', C.c_void_p)]
+    if r := vk.vkCreateInstance(C.byref(CreateInfo(sType=1)), None, C.byref(inst)): raise ValueError(f'vkCreateInstance {r}')
+    try:
+        if vk.vkEnumeratePhysicalDevices(inst, C.byref(n), None) or not n.value: return 0
+        devs = (C.c_void_p * n.value)()
+        if vk.vkEnumeratePhysicalDevices(inst, C.byref(n), devs) < 0: return 0
+        for d in devs[:n.value]:
+            props = (C.c_uint64 * 256)()   # VkPhysicalDeviceProperties is 824 bytes; limits.minStorageBufferOffsetAlignment is at 624
+            vk.vkGetPhysicalDeviceProperties(C.c_void_p(d), props); worst = max(worst, props[624 // 8])
+    finally: vk.vkDestroyInstance(inst, None)
+    return worst
+
+
+ANSWERS = {'subgroup_size': VK['SUBGROUP_SIZE'], 'ssbo_align': device_ssbo_align(), 'gs_passthrough': False, 'shared_max': VK['SHARED_MAX'], 'gather_bias': GATHER_BIAS}
+# both packers pass only absences validated against the split (a dump of another registered build: Mario Kart World 1.0.0 beside 1.8.0). Workers inherit the same file.
+absent = set()
+if absent_file := os.environ.get('DMSH_VK_ABSENT_FILE'):
+    with open(absent_file, encoding='utf-8') as f: absent = set(f.read().splitlines())
+keys = delta.package_keys(want, loc, PAIRS, absent, NS['build_keys']) if want else sorted(loc.keys() - absent)
 NJ = int(os.environ.get('J', '8')); BATCH = max(1, int(os.environ.get('DMSH_VK_BATCH', '64')))
 STAGE_OF = {k: loc[k][0][:2] for k in keys}   # the package file's name gives the stage (dmsh_build.py job_for)
 ORDER = [k for k in keys if STAGE_OF[k] != 'vs'] + [k for k in keys if STAGE_OF[k] == 'vs']   # pixel shaders first: their inputs pad their vertex shaders' outputs
@@ -890,7 +935,7 @@ def result_file(path):
     except (OSError, ValueError, KeyError, TypeError, IndexError): return None, False
     # 'vk' is the library version (VKV), not the tools digest: tools that vk_android_same.tsv maps to a version make that version's bytes, so its results stay valid (until
     # 2026-11-27 the digest: a same-output change such as the live layer threw away a phone's whole run-time layer, every shader translated again during play)
-    return (h if (h.get('vk'), h.get('inputs'), h.get('raw'), h.get('val'), h.get('key')) == (VKV, INPUTS, RAW, VAL_ID, os.path.basename(path)[:-2]) else None), False
+    return (h if (h.get('vk'), h.get('inputs'), h.get('raw'), h.get('val'), h.get('key'), h.get('sa', VK['SSBO_ALIGN'])) == (VKV, INPUTS, RAW, VAL_ID, os.path.basename(path)[:-2], ANSWERS['ssbo_align']) else None), False
 
 
 def result_head(path):
@@ -907,6 +952,7 @@ def write_result(key, st, err, r, ps_in, sync=True):
     h = {'vk': VKV, 'inputs': INPUTS, 'raw': RAW, 'val': VAL_ID, 'key': key, 'stage': STAGE_OF[key], 'st': st, 'err': err, 'ps_inputs': sorted(ps_in) if ps_in is not None else None,
          'refl': refl, 'modules': [[variant, size, len(stored), codec] for variant, size, stored, codec, _ in modules]}
     if refl and refl.get('reused'): h['reused'] = refl['reused']
+    if ANSWERS['ssbo_align'] != VK['SSBO_ALIGN']: h['sa'] = ANSWERS['ssbo_align']
     j = json.dumps(h, separators=(',', ':')).encode()
     tmp = result_path(key) + f'.{os.getpid()}.tmp'
     with open(tmp, 'wb') as f:
@@ -1103,6 +1149,7 @@ if WORKER:
             while not stopped():
                 try: item = jobs.get(timeout=1)
                 except QueueEmpty: continue
+                if item is None: return   # (Pool.close: nothing more to wait for)
                 n, batch, where, ps_in = json.loads(item)
                 try:
                     for key, (name, k, off, ln) in where.items(): loc[key] = (name, k); at[(name, k)] = (off, ln)
@@ -1133,6 +1180,7 @@ MANIFEST_PATH = str(GAME.table(delta.MANIFEST))
 
 def load_manifest():
     """(the profile's manifest when it is of this version, game and inputs, else None; why not)"""
+    if ANSWERS['ssbo_align'] != VK['SSBO_ALIGN']: return None, f'{MANIFEST_PATH} is of storage buffers at {VK["SSBO_ALIGN"]}, this device needs {ANSWERS["ssbo_align"]}'
     try: m = delta.parse_manifest(open(MANIFEST_PATH).read())
     except FileNotFoundError: return None, f'no {MANIFEST_PATH}'
     except (OSError, ValueError) as e: return None, f'{MANIFEST_PATH}: {e}'
@@ -1158,6 +1206,7 @@ def older_libraries():
         try: L = delta.Library(f)
         except (OSError, ValueError, struct.error) as e: print(f'delta: {f} skipped: {e}', flush=True); continue
         if L.game != GAME.id: L.close(); continue
+        if L.sa != ANSWERS['ssbo_align']: print(f'delta: {f} skipped: built for storage buffers at {L.sa}, this device needs {ANSWERS["ssbo_align"]}', flush=True); L.close(); continue
         libs.append(L)
     return sorted(libs, key=lambda L: -os.stat(L.path).st_mtime)
 
@@ -1358,7 +1407,9 @@ class Pool:
         """Stop the workers (each ends after the shader in hand; a rerun translates what has no result) and close their interpreters"""
         if self.closed: return
         self.closed = True
-        if self.stop is not None: self.stop.put(1)
+        if self.stop is not None:
+            self.stop.put(1)
+            for _ in range(self.n * self.t): self.jobs.put(None)   # wakes the threads that wait for a batch: a queue's get sleeps whole seconds
         for th in self.threads:
             while th.is_alive(): th.join(0.1)
         for it in self.interps:
@@ -1388,10 +1439,13 @@ def close_pool():
 
 
 def phase_batches(phase, batch, procs):
-    """At most batch shaders a translator call; share a small phase between the available workers too"""
-    if not phase: return []
-    size = min(batch, (len(phase) + procs - 1) // procs)
-    return [phase[i:i + size] for i in range(0, len(phase), size)]
+    """At most batch shaders a translator call, the last ones smaller: a batch takes at most half of its share of what is left, so the workers end a phase together. With
+    whole batches to the end, every worker but one waited for the last"""
+    out, i = [], 0
+    while i < len(phase):
+        n = min(batch, max(4, -(-(len(phase) - i) // (2 * procs)))) if procs > 1 else batch
+        out.append(phase[i:i + n]); i += n
+    return out
 
 
 def live_groups(order, stages, pairs, limit, cap=0):

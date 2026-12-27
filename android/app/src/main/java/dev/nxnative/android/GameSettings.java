@@ -383,6 +383,7 @@ final class GameSettings {
         // GameDisplay.kind); the presets, window and 3D scene rows, Peanuts' Console mode and Resolution scale and the old Upscaler are not shown beside them
         GameDisplay.rows(a, g, picture::add, again);
         EldenSettings.pictureRows(a, id, picture::add, again);   // ELDEN RING: the game's output and 3D scene size
+        WitcherSettings.pictureRows(a, id, picture::add, again);   // The Witcher 3: the output, the 3D scene and the shadows
         List<ResPresets.Preset> rps = ResPresets.presets(prof);
         boolean simple = Prefs.simpleRes(a, id);   // a game with Resolution presets and the tester rows off (Settings › Help): Resolution's choices alone, no Advanced, Upscaler or Dynamic resolution
         if (true) {   // (GameDisplay above, for every game)
@@ -1163,7 +1164,7 @@ final class GameSettings {
     private static void frameGen(MainActivity a, Game g, Runnable done) {
         String id = g.titleId;
         ownSheet(a, g, Tx.s(R.string.settings_frame_generation), Lsfg.own(a, id), Lsfg.label(a, null),
-                 box -> Lsfg.rows(a, box, Lsfg.find(a) != null ? "" : Tx.s(R.string.game_put_dll_in_documents), () -> {}, id), () -> Lsfg.ownClear(a, id), done);
+                 box -> Lsfg.rows(a, box, null, () -> {}, id), () -> Lsfg.ownClear(a, id), done);
     }
     private static void overlay(MainActivity a, Game g, Runnable done) {
         String id = g.titleId;
@@ -1329,7 +1330,7 @@ final class GameSettings {
     }
     private static void dlssSharp(MainActivity a, Game g, Runnable done) {   // the DLSS stand-in's RCAS (DlssTune, DM_VK_DLSS_SHARP; GSR 2's and FSR 1's); the in-game panel changes it live
         StepSlider.dialog(a, DlssTune.sharpTitle(GameUpscaler.dlssMode(a, g.titleId)), " · " + g.name, DlssTune.sharpNames(), GameUpscaler.dlssSharp(a, g.titleId), Tx.s(R.string.game_softer), Tx.s(R.string.game_sharper),
-                          DlssTune.sharpName(DlssTune.SHARP_DEFAULT), GameUpscaler.ownDlssSharp(a, g.titleId), v -> GameUpscaler.dlssSharp(a, g.titleId, v), done);
+                          DlssTune.sharpName(GameUpscaler.dlssSharpDefault(g.titleId)), GameUpscaler.ownDlssSharp(a, g.titleId), v -> GameUpscaler.dlssSharp(a, g.titleId, v), done);
     }
 
     private static void motionSens(MainActivity a, Game g, Runnable done) {   // the phone's gyro scale (Prefs.MOTION_PCT, DM_MOTION_SENS); read when the game starts

@@ -11,4 +11,16 @@
     <string name="er_fps60_off">Oyun kendi 30 veya 40 fps sınırını korur.</string>
     <string name="ctrl_dock">Dock moduna geç</string>
     <string name="ctrl_dock_hint">Oyun kumandaları yeniden istedi: bazı oyunlar el modunda yalnızca bir oyuncu kabul eder. Dock moduna geçip OK\'e basın.</string>
+    <string name="w3_output_own">Oyunun kendisi (elde 720p, dokta 1080p)</string>
+    <string name="w3_scene_half">Dinamik, en az %1$s</string>
+    <string name="w3_shadows">Güneş gölgeleri</string>
+    <string name="w3_sharpen">Oyunun ek keskinliği</string>
+    <string name="w3_scene_sharp">Daha keskin (30 fps için, daha çok GPU)</string>
+    <string name="w3_scene_fixed">Sabit: %1$s</string>
+    <string name="w3_textures">Hareket halinde dokular</string>
+    <string name="w3_steady">Bitkiler ve hareket (FSR 3.1)</string>
+    <string name="w3_steady_more">Daha kararlı</string>
+    <string name="w3_steady_own">FSR varsayılanı</string>
+    <string name="w3_shadows_own">Oyunun kendisi</string>
+    <string name="w3_shadows_light">Daha hafif (yarı ayrıntı)</string>
 </resources>

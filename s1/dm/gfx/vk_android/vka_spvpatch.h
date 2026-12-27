@@ -67,6 +67,8 @@ typedef struct { uint32_t binding, ubo_binding, off, sampler_binding; } vka_tabp
 uint32_t *vka_spv_table_pool(const uint32_t *w, size_t nw, const vka_tabpool *t, int nt, uint32_t pool_set, uint32_t pool_binding, uint32_t max_id, size_t *out_nw, int *sites, char *err, size_t errn);
 // PEANUTS end
 
+// A copy that also writes FragDepth to location 0, or NULL for shaders outside the depth-only case (Banana #1155).
+uint32_t *vka_spv_depth_color(const uint32_t *words, size_t count, size_t *out_count);
 // PEANUTS(upstream-candidate): preserve the rounding of arithmetic feeding a translated FragDepth store. NULL if no decorations are needed.
 uint32_t *vka_spv_precise_depth(const uint32_t *words, size_t count, size_t *out_count);
 
@@ -117,3 +119,5 @@ size_t vka_spv_drop_nonuniform(uint32_t *w, size_t nw);
 // Ported from Asterwake 1.0.13 (GPL-3.0): physical storage buffer pointers made without 64-bit integers, for a device without shaderInt64 (vka_spvpatch.c vka_spv_i64_ptr).
 // A malloc'd copy (*out_nw words, *sites the pointers made); NULL with err empty when the module declares no Int64, NULL with the reason in err otherwise
 uint32_t *vka_spv_i64_ptr(const uint32_t *w, size_t nw, size_t *out_nw, int *sites, char *err, size_t errn);
+// Remove the translator's unused trailing CullDistance from per-vertex blocks in place. Returns the new word count, unchanged if it may be read or written.
+size_t vka_spv_trim_cull(uint32_t *w, size_t nw);
