@@ -18,11 +18,13 @@ jobs:
         run: $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "platforms;android-36" "build-tools;36.0.0" "cmake;3.22.1"
       - name: Install build Python dependencies
         run: python3 -m pip install fonttools
+      - name: Build native on-device packer
+        run: bash android/ondevice/build.sh "$GITHUB_WORKSPACE/pack-work"
       - name: Build Maleoon 920A Mali APK
         working-directory: android/app
         run: |
           for attempt in 1 2 3 4 5; do
-            ./gradlew assembleRelease --no-daemon --max-workers=2 -x peanutsJvmTest -x zeldaEnvCheck -PnxFlavor=matepad -PnxMinSdk=31 -PnxLsfg=false -PnxZerofg=false -PnxPackEngine=fake && exit 0
+            ./gradlew assembleRelease --no-daemon --max-workers=2 -x peanutsJvmTest -x zeldaEnvCheck -PnxFlavor=matepad -PnxMinSdk=31 -PnxLsfg=false -PnxZerofg=false -PnxPackStage="$GITHUB_WORKSPACE/pack-work/stage" && exit 0
             echo "Gradle attempt $attempt failed, retrying after Maven throttling"
             sleep 30
           done
