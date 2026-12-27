@@ -31,6 +31,8 @@ jobs:
           sh s1/dm/gfx/tools/vk_android_spv_native/build.sh "$GITHUB_WORKSPACE/pack-work/stage/lib/libdmsh_spvn.so" "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/clang" --target=aarch64-linux-android33
           sh s1/dm/tools/rwspin_native/build.sh "$GITHUB_WORKSPACE/pack-work/stage/lib/libdmsh_rwspin.so" "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/clang" --target=aarch64-linux-android33
           sh s1/dm/third_party/ooz/build.sh "$GITHUB_WORKSPACE/pack-work/stage/lib/libunoodle.so" "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/clang++" --target=aarch64-linux-android33
+          mkdir -p "$GITHUB_WORKSPACE/pack-work/stage/python/lib/python3.14/site-packages/lz4/frame"
+          cp s1/third_party/lz4/lz4/frame/*.py "$GITHUB_WORKSPACE/pack-work/stage/python/lib/python3.14/site-packages/lz4/frame/" 2>/dev/null || cp "$GITHUB_WORKSPACE/pack-work/src/lz4-4.4.5/lz4/frame/"*.py "$GITHUB_WORKSPACE/pack-work/stage/python/lib/python3.14/site-packages/lz4/frame/"
           sh s1/dm/peanuts/pack_worker/build.sh "$GITHUB_WORKSPACE/pack-work/stage" "$GITHUB_WORKSPACE/pack-work/py/prefix/include/python3.14"
       - name: Inspect native packer stage
         run: find pack-work/stage -maxdepth 4 -type f -printf "%p %s bytes\n" | sort
