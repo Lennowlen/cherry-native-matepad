@@ -18,8 +18,10 @@ jobs:
         run: $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "platforms;android-36" "build-tools;36.0.0" "cmake;3.22.1"
       - name: Install build Python dependencies
         run: python3 -m pip install fonttools
+      - name: Install zsh
+        run: sudo apt-get update && sudo apt-get install -y zsh
       - name: Build native on-device packer
-        run: bash android/ondevice/build.sh "$GITHUB_WORKSPACE/pack-work"
+        run: zsh android/ondevice/build.sh "$GITHUB_WORKSPACE/pack-work"
       - name: Build Maleoon 920A Mali APK
         working-directory: android/app
         run: |
