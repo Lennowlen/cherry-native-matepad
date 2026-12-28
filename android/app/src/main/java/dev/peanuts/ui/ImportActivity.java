@@ -120,8 +120,9 @@ public final class ImportActivity extends Activity {
         if (!tmpDir.isDirectory() && !tmpDir.mkdirs()) throw new Exception("cannot create importer cache");
         List<File> temps = new ArrayList<>();
         File tmp = new File(tmpDir, "selected-" + name);
-        say("copying " + name + " …"); copy(u, tmp); temps.add(tmp);
+        temps.add(tmp);
         try {
+            say("copying " + name + " …"); copy(u, tmp);
             String probe = dev.peanuts.importer.Native.probe(tmp.getPath());
             if (probe == null) { say(name + ": " + dev.peanuts.importer.Native.lastError()); return; }
             JSONArray titles = new JSONArray(probe); String base = null, label = name;
@@ -145,10 +146,10 @@ public final class ImportActivity extends Activity {
                     Arrays.sort(siblings, Comparator.comparing(File::getName, String.CASE_INSENSITIVE_ORDER));
                     for (File sibling : siblings) {
                         Matcher m = TITLE_ID_IN_NAME.matcher(sibling.getName());
-                        if (m.find() && !base.equalsIgnoreCase(applicationId(m.group(1)))) continue;
+                        if (!m.find() || !base.equalsIgnoreCase(applicationId(m.group(1)))) continue;
                         File extra = new File(tmpDir, "sibling-" + temps.size() + "-" + sibling.getName());
                         say("copying " + sibling.getName() + " …");
-                        copy(sibling, extra); temps.add(extra);
+                        temps.add(extra); copy(sibling, extra);
                     }
                 }
             }
@@ -158,7 +159,7 @@ public final class ImportActivity extends Activity {
             String[] inputs = temps.stream().map(File::getPath).toArray(String[]::new);
             int r = dev.peanuts.importer.Native.writeNup(next.getPath(), inputs, base, -1, new String[0], (step, done, total) -> say(step + " " + (total > 0 ? done * 100 / total : 0) + " %"));
             if (r != 0) { say(label + ": " + dev.peanuts.importer.Native.lastError()); next.delete(); return; }
-            if (out.isFile() && !out.delete()) { next.delete(); say(label + ": cannot replace the existing NUP"); return; }
+            // Same directory: rename atomically replaces the old pack on Android. Never unlink it first.
             if (!next.renameTo(out)) { next.delete(); say(label + ": cannot finish the imported NUP"); return; }
             AutoCover.of(this, tmp, base);
             say(label + " (" + base + ") imported: " + out.getName());

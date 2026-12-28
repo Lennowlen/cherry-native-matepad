@@ -509,6 +509,10 @@ def nxBundled = tasks.register('nxBundledDrivers', Sync) {
 android.sourceSets.main.assets.srcDir(layout.buildDirectory.dir('bundled/assets'))
 tasks.named('preBuild') { dependsOn nxBundled }
 
+// Applied scripts must use the same resolved flavor and feature flags as the launcher.
+ext.nxReplayFlavor = nxFlavor
+ext.nxReplayLsfg = nxLsfg
+ext.nxReplayZerofg = nxZerofg
 apply from: 's1.gradle'   // 297 S1: the Switch 1 engine (Peanuts Native 0.1.11-1); before the packer's tasks, which read s1Games
 
 // The on-device packer's native side (android/ONDEVICE.md "In the APK"; not with -PnxPackEngine=fake). android/ondevice/build.sh makes its stage on the Mac;

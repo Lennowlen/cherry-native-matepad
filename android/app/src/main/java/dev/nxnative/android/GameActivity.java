@@ -1228,12 +1228,14 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         // Switch 2 games (and the standard build) keep the notice below: their engine needs 1.3
         if (!"standard".equals(BuildConfig.NX_FLAVOR) && id != null && id.startsWith("01") && !api.startsWith("1.0") && !"?".equals(api)) {
             final String a = api;
-            new AlertDialog.Builder(this).setTitle(Tx.s(R.string.vk_old_title)).setCancelable(true).setOnCancelListener(x -> end())
-                    .setMessage(Tx.s(R.string.vk_old_compat, api))
+            String loader = f.get("vk.instance");
+            boolean oldLoader = loader != null && Readiness.compare(loader, "1.3") < 0;
+            new AlertDialog.Builder(this).setTitle(Tx.s(oldLoader ? R.string.vk_loader_title : R.string.vk_old_title)).setCancelable(true).setOnCancelListener(x -> end())
+                    .setMessage(oldLoader ? Tx.s(R.string.vk_loader_compat, loader, api) : Tx.s(R.string.vk_old_compat, api))
                     .setPositiveButton(Tx.s(R.string.vk_old_continue), (x, w) -> { android.util.Log.i("nxnative", "[nxlaunch] [readiness] " + id + ": Vulkan " + a + ": the player continued in the compatibility mode"); start(); })
                     .setNeutralButton(Tx.s(R.string.def_a_pick_driver), (x, w) -> { dev.peanuts.ui.DriverActivity.openPlain(this, id, getIntent().getStringExtra("name")); end(); })
                     .create().show();
-            android.util.Log.i("nxnative", "[nxlaunch] [readiness] " + id + ": Vulkan " + api + " (older than 1.3): the compatibility-mode notice, with Continue");
+            android.util.Log.i("nxnative", "[nxlaunch] [readiness] " + id + ": Vulkan " + api + ", loader " + loader + ": the compatibility-mode notice, with Continue");
             return;
         }
         AlertDialog d = new AlertDialog.Builder(this).setTitle(Tx.s(R.string.game_not_ready_for_this_game)).setCancelable(true).setOnCancelListener(x -> end())   // 330: Back closes it

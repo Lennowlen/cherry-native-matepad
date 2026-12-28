@@ -2,8 +2,16 @@ name: Build MatePad 12 X APK
 
 on:
   workflow_dispatch:
+    inputs:
+      full_catalog:
+        description: Include the full Switch 2 catalog (all Switch 1 profiles are always included)
+        type: boolean
+        default: true
   push:
     branches: [matepad-maleoon-920a]
+
+permissions:
+  contents: read
 
 jobs:
   build:
@@ -50,14 +58,34 @@ jobs:
           echo "Native packer stage validated"
       - name: Build Maleoon 920A Mali APK
         working-directory: android/app
+        shell: bash
+        env:
+          FULL_CATALOG: ${{ inputs.full_catalog || false }}
         run: |
-          for attempt in 1 2 3 4 5; do
-            ./gradlew assembleRelease --no-daemon --max-workers=2 -x peanutsJvmTest -x zeldaEnvCheck -PnxFlavor=matepad -PnxMinSdk=31 -PnxLsfg=false -PnxZerofg=false -PnxPackStage="$GITHUB_WORKSPACE/pack-work/stage" && exit 0
-            echo "Gradle attempt $attempt failed, retrying after Maven throttling"
-            sleep 30
+          set -o pipefail
+          args=(-PnxFlavor=matepad -PnxMinSdk=31 -PnxLsfg=false -PnxZerofg=false
+                -PnxApp=matepad "-PnxLabel=Cherry Native MatePad" "-PnxPackStage=$GITHUB_WORKSPACE/pack-work/stage")
+          # Only nxGames (Switch 2) is reduced for push builds. Switch 1 has its own catalog.
+          if [[ "$FULL_CATALOG" != true ]]; then args+=(-PnxGames=040074A01BF12000); fi
+          for attempt in 1 2 3; do
+            if ./gradlew assembleRelease --no-daemon --max-workers=2 -x peanutsJvmTest -x zeldaEnvCheck "${args[@]}" 2>&1 | tee "$RUNNER_TEMP/gradle.log"; then exit 0; fi
+            if [[ "$attempt" == 3 ]] || ! grep -Eqi '429 |Too Many Requests|status code 50[234]|timed out|Connection reset' "$RUNNER_TEMP/gradle.log"; then exit 1; fi
+            sleep $((attempt * 30))
           done
-          exit 1
+      - name: Verify packaged Switch 1 compatibility renderer
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          from zipfile import ZipFile
+          apk, = Path('android/app/build/outputs/apk').rglob('*.apk')
+          with ZipFile(apk) as z:
+              lib = z.read('lib/arm64-v8a/libnxhost_s1.so')
+              if b'Mali shadow/staging buffer mode enabled' not in lib or b'older than 1.3, the replay takes' not in lib or b'the replay needs 1.3' in lib:
+                  raise SystemExit('Wrong Switch 1 Vulkan renderer in ' + apk.name)
+          print('Verified Switch 1 compatibility renderer in', apk.name)
+          PY
       - uses: actions/upload-artifact@v4
         with:
           name: cherry-native-matepad-maleoon-920a
+          if-no-files-found: error
           path: android/app/build/outputs/apk/**/*.apk
