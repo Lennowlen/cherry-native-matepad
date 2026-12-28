@@ -84,7 +84,9 @@ class ReadinessJvm(unittest.TestCase):
     def setUpClass(cls):
         cls.tmp = tempfile.TemporaryDirectory()
         cls.classes = Path(cls.tmp.name) / 'classes'
-        subprocess.run(['javac', '-Xlint:all', '-Werror', '-d', str(cls.classes), str(WORDS), str(SRC / 'Readiness.java'), str(TEST)], check=True, capture_output=True, text=True)
+        stub = Path(cls.tmp.name) / 'BuildConfig.java'
+        stub.write_text('package dev.nxnative.android; public final class BuildConfig { public static final String NX_FLAVOR = "standard"; }', encoding='utf-8')
+        subprocess.run(['javac', '-encoding', 'UTF-8', '-Xlint:all', '-Werror', '-d', str(cls.classes), str(stub), str(WORDS), str(SRC / 'Readiness.java'), str(TEST)], check=True, capture_output=True, text=True)
 
     @classmethod
     def tearDownClass(cls):

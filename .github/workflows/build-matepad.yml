@@ -23,6 +23,12 @@ jobs:
           distribution: temurin
           java-version: '17'
           cache: gradle
+      - name: Check launcher resources and Vulkan readiness
+        run: |
+          javac -encoding UTF-8 -d "$RUNNER_TEMP/strings-test" android/app/src/jvmtest/java/dev/nxnative/android/StringsPtJvmTest.java
+          java -cp "$RUNNER_TEMP/strings-test" dev.nxnative.android.StringsPtJvmTest android/app/src/main/res
+          python3 scripts/check_ui_strings.py
+          python3 -m unittest discover -s dm/tools/tests -p test_android_readiness.py
       - name: Install Android SDK
         run: $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "platforms;android-36" "build-tools;36.0.0" "cmake;3.22.1"
       - name: Install build Python dependencies
