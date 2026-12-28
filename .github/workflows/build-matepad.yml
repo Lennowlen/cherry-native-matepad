@@ -14,6 +14,7 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
+          cache: gradle
       - name: Install Android SDK
         run: $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "platforms;android-36" "build-tools;36.0.0" "cmake;3.22.1"
       - name: Install build Python dependencies
@@ -34,8 +35,19 @@ jobs:
           mkdir -p "$GITHUB_WORKSPACE/pack-work/stage/python/lib/python3.14/site-packages/lz4/frame"
           cp s1/third_party/lz4/lz4/frame/*.py "$GITHUB_WORKSPACE/pack-work/stage/python/lib/python3.14/site-packages/lz4/frame/" 2>/dev/null || cp "$GITHUB_WORKSPACE/pack-work/src/lz4-4.4.5/lz4/frame/"*.py "$GITHUB_WORKSPACE/pack-work/stage/python/lib/python3.14/site-packages/lz4/frame/"
           sh s1/dm/peanuts/pack_worker/build.sh "$GITHUB_WORKSPACE/pack-work/stage" "$GITHUB_WORKSPACE/pack-work/py/prefix/include/python3.14"
-      - name: Inspect native packer stage
-        run: find pack-work/stage -maxdepth 4 -type f -printf "%p %s bytes\n" | sort
+      - name: Validate native packer stage
+        run: |
+          required=(
+            lib/libpython3.14.so lib/libnxpack.so lib/libzbicdec.so lib/libcra.so
+            lib/libdmsh_xlate.so lib/libdmsh_xlate_s1.so lib/libSPIRV-Tools-shared.so
+            lib/libdmsh_spvn.so lib/libdmsh_rwspin.so lib/libunoodle.so
+            python/bin/nxpack_worker
+            python/lib/python3.14/site-packages/lz4/frame/__init__.py
+          )
+          for f in "${required[@]}"; do
+            test -s "pack-work/stage/$f" || { echo "Missing native packer file: $f"; exit 1; }
+          done
+          echo "Native packer stage validated"
       - name: Build Maleoon 920A Mali APK
         working-directory: android/app
         run: |
