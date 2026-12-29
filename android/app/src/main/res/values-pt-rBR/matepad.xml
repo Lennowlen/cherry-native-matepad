@@ -4,6 +4,7 @@
     <string name="mp_balanced">Equilibrado · 0,75× FXAA</string>
     <string name="mp_detail">Qualidade · 1× SGSR1</string>
     <string name="mp_compat">Compatibilidade · 1× FXAA</string>
+    <string name="mp_adaptive">Adaptativo 30 FPS · próxima abertura</string>
     <string name="mp_follow">Usar padrões do Switch 1</string>
-    <string name="mp_note">Os perfis portáteis se aplicam ao reiniciar o jogo. Todos os perfis mantêm a resolução e o filtro escolhidos e usam otimizações seguras de replay Mali quando disponíveis. Ajuste os FPS separadamente.</string>
+    <string name="mp_note">Os perfis portáteis se aplicam ao reiniciar o jogo. Todos os perfis mantêm a resolução e o filtro escolhidos e usam otimizações seguras de replay Mali quando disponíveis. O modo adaptativo lê a última execução e muda apenas a próxima abertura.</string>
 </resources>

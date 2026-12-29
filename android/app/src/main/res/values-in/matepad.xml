@@ -4,6 +4,7 @@
     <string name="mp_balanced">Seimbang · 0,75× FXAA</string>
     <string name="mp_detail">Kualitas · 1× SGSR1</string>
     <string name="mp_compat">Kompatibilitas · 1× FXAA</string>
+    <string name="mp_adaptive">Adaptif 30 FPS · saat dibuka lagi</string>
     <string name="mp_follow">Ikuti pengaturan Switch 1</string>
-    <string name="mp_note">Profil Handheld berlaku saat game dibuka ulang. Semua preset mempertahankan resolusi dan filter yang dipilih serta memakai optimasi replay Mali yang aman jika didukung. FPS diatur terpisah.</string>
+    <string name="mp_note">Profil Handheld berlaku saat game dibuka ulang. Semua preset mempertahankan resolusi dan filter yang dipilih serta memakai optimasi replay Mali yang aman jika didukung. Adaptif 30 FPS membaca run terakhir dan mengubah peluncuran berikutnya saja.</string>
 </resources>

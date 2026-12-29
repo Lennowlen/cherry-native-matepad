@@ -112,6 +112,10 @@ final class GameDisplay {
         boolean global = sp.getBoolean(S1 + MatePadTuning.OPT, true);
         return id == null ? global : sp.getBoolean(gk(MatePadTuning.OPT, id), global);
     }
+    static boolean matePadAdaptive(SharedPreferences sp, String id) {
+        boolean global = sp.getBoolean(S1 + MatePadAdaptive.KEY, false);
+        return id == null ? global : sp.getBoolean(gk(MatePadAdaptive.KEY, id), global);
+    }
     static String s1Str(SharedPreferences sp, String key, String id, String dflt) { return sp.getString(gk(key, id), sp.getString(S1 + key, dflt)); }
     static String s1Mode(SharedPreferences sp, String id) {
         if (EldenSettings.on(id)) return DOCK;
@@ -145,13 +149,19 @@ final class GameDisplay {
     /** 327: whether a game offers the Resolution factor: every Switch 1 game; on Switch 2 only a game that really draws smaller by it (its window size: window_fn,
      *  Donkey Kong Bananza). Zelda (scene overlays) has Mode rows and its own rows (s2Rows); the others get Mode alone (the graphics scale follows it) */
     static boolean s2Factor(String id) { if (id == null || !id.startsWith("04")) return true; Profile p = Profile.of(id); return p != null && "window".equals(p.resolution); }
-    static List<String> s1Env(SharedPreferences sp, String id) {
+    static List<String> s1Env(Context c, SharedPreferences sp, String id) {
         List<String> out = new ArrayList<>();
         out.add("DM_OPMODE=" + (DOCK.equals(s1Mode(sp, id)) ? 1 : 0));
-        String line = ResScale.line(s1Factor(sp, id)); if (line != null && !(id != null && id.startsWith("04"))) out.add(line);   // 327: no host scale on Switch 2 (it cost more than it saved below 1x; the factor is the window size there, env())   // 326: no host scale below 1x on Switch 2 (plan(): it cost more than it saved)
+        String factor = s1Factor(sp, id), up = s1Upscaler(sp, id);
+        if (matePadAdaptive(sp, id)) {
+            MatePadAdaptive.Choice choice = MatePadAdaptive.fromLatestLog(c, id, factor, up);
+            factor = choice.factor;
+            up = choice.upscaler;
+        }
+        String line = ResScale.line(factor); if (line != null && !(id != null && id.startsWith("04"))) out.add(line);   // 327: no host scale on Switch 2 (it cost more than it saved below 1x; the factor is the window size there, env())   // 326: no host scale below 1x on Switch 2 (plan(): it cost more than it saved)
         // 317: each engine its own upscaler lines. Switch 1 (Peanuts' host) reads DM_VK_FSR / DM_VK_PRESENT_SGSR and never DM_VK_PRESENT_SCALE (its FSR choice was lost
         // and the picture only stretched); Switch 2 reads DM_VK_PRESENT_SCALE. Both: DM_VK_FSR_SHARP (the FSR sharpness row), and the game's own upscaler as FSR 1 (NDSR 2)
-        String up = s1Upscaler(sp, id); float sh = sp.getFloat(gk("ndsr_sharp", id), sp.getFloat("ndsr_sharp", 0.25f));
+        float sh = sp.getFloat(gk("ndsr_sharp", id), sp.getFloat("ndsr_sharp", 0.25f));
         if (id != null && id.startsWith("01")) { out.add("DM_VK_FSR=" + ("fsr1".equals(up) ? 1 : 0)); out.add("DM_VK_PRESENT_SGSR=" + ("sgsr1".equals(up) ? 1 : 0)); out.add("DM_VK_PRESENT_FXAA=" + ("fxaa".equals(up) ? 1 : 0)); }   // 324: FXAA, the cheap present pass
         else out.add("DM_VK_PRESENT_SCALE=" + up);
         out.add("DM_VK_FSR_SHARP=" + sh); out.add("DM_VK_NDSR=2"); out.add("DM_VK_NDSR_SHARP=" + sh);
@@ -405,7 +415,7 @@ final class GameDisplay {
         if (!on(prof)) {   // EVOLVED: 274 §4 — Switch 1 (or a Switch 2 title without Mode rows): the one place its picture lines come from
             env.removeIf(l -> l.startsWith("DM_OPMODE=") || l.startsWith("DM_RES_SCALE=") || l.startsWith("DM_VK_PRESENT_SCALE=") || l.startsWith("DM_VK_VRS")
                     || l.startsWith("DM_VK_FSR=") || l.startsWith("DM_VK_FSR_SHARP=") || l.startsWith("DM_VK_NDSR=") || l.startsWith("DM_VK_NDSR_SHARP=") || l.startsWith("DM_VK_PRESENT_SGSR=") || l.startsWith("DM_VK_PRESENT_FXAA=") || l.startsWith("DM_VK_PRESENT_NEAREST="));   // 317: one upscaler (s1Env), not GameUpscaler's lines as well
-            env.addAll(s1Env(sp, id));
+            env.addAll(s1Env(c, sp, id));
             // 327: a Switch 2 game that sizes its 3D scenes by the graphics scale (graphics_scale rows: Mario Kart World), below 1x: the row for the mode's window times
             // the factor (the largest that fits, else the smallest: MKW handheld scale 2, 1280x720), as Banana Native's Game resolution; the game draws smaller itself
             double fv = s2Factor(id) ? factorValue(s1Factor(sp, id)) : 1.0;
@@ -511,9 +521,10 @@ final class GameDisplay {
     }
 
     private static String[] matePadNames() {
-        return new String[]{Tx.s(R.string.mp_fast), Tx.s(R.string.mp_balanced), Tx.s(R.string.mp_detail), Tx.s(R.string.mp_compat)};
+        return new String[]{Tx.s(R.string.mp_fast), Tx.s(R.string.mp_balanced), Tx.s(R.string.mp_detail), Tx.s(R.string.mp_compat), Tx.s(R.string.mp_adaptive)};
     }
     private static int matePadIndex(SharedPreferences sp, String id) {
+        if (matePadAdaptive(sp, id)) return MatePadAdaptive.INDEX;
         if (id == null) return MatePadTuning.selected(sp.getString(S1 + K_MODE, HANDHELD),
                 sp.getString(S1 + K_FACTOR, MatePadTuning.SCALE), sp.getString(S1 + K_UPSCALER, MatePadTuning.FILTER), matePadOpt(sp, null));
         return MatePadTuning.selected(s1Mode(sp, id), s1Factor(sp, id), s1Upscaler(sp, id), matePadOpt(sp, id));
@@ -523,7 +534,7 @@ final class GameDisplay {
         return ix < 0 ? Tx.s(R.string.game_custom) : matePadNames()[ix];
     }
     private static Ui.Setting matePadRow(Context a, SharedPreferences sp, String id, Runnable done) {
-        String[] keys = {K_MODE, K_FACTOR, K_UPSCALER, MatePadTuning.OPT};
+        String[] keys = {K_MODE, K_FACTOR, K_UPSCALER, MatePadTuning.OPT, MatePadAdaptive.KEY};
         String title = Tx.s(R.string.mp_profile);
         return new Ui.Setting(a, "🎛", title, v -> {
             String[] labels = matePadNames();
@@ -535,13 +546,23 @@ final class GameDisplay {
             if (id != null && java.util.Arrays.stream(keys).noneMatch(k -> sp.contains(gk(k, id)))) cur = labels.length - 1;
             choose(a, title, labels, cur, w -> {
                 SharedPreferences.Editor e = sp.edit();
-                if (id != null && w == MatePadTuning.SCALES.length) {
+                if (id != null && w == MatePadTuning.SCALES.length + 1) {
                     for (String k : keys) e.remove(gk(k, id));
                     e.remove(gk(K_UPSCALER_MANUAL, id));
+                } else if (w == MatePadAdaptive.INDEX) {
+                    if (id == null) {
+                        e.putString(S1 + K_MODE, HANDHELD).putString(S1 + K_FACTOR, "1").putString(S1 + K_UPSCALER, "sgsr1");
+                        e.putBoolean(S1 + MatePadTuning.OPT, true).putBoolean(S1 + MatePadAdaptive.KEY, true);
+                    } else {
+                        e.putString(gk(K_MODE, id), HANDHELD).putString(gk(K_FACTOR, id), "1").putString(gk(K_UPSCALER, id), "sgsr1");
+                        e.putBoolean(gk(MatePadTuning.OPT, id), true).putBoolean(gk(MatePadAdaptive.KEY, id), true);
+                        e.putBoolean(gk(K_UPSCALER_MANUAL, id), true);
+                    }
                 } else {
                     String[] values = {HANDHELD, MatePadTuning.SCALES[w], MatePadTuning.FILTERS[w]};
                     for (int i = 0; i < values.length; i++) e.putString(id == null ? S1 + keys[i] : gk(keys[i], id), values[i]);
                     e.putBoolean(id == null ? S1 + MatePadTuning.OPT : gk(MatePadTuning.OPT, id), MatePadTuning.tuned(w));
+                    e.putBoolean(id == null ? S1 + MatePadAdaptive.KEY : gk(MatePadAdaptive.KEY, id), false);
                     if (id != null) e.putBoolean(gk(K_UPSCALER_MANUAL, id), true);
                 }
                 e.commit();
