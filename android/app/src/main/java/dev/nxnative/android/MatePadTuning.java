@@ -10,6 +10,7 @@ final class MatePadTuning {
         "DM_VK_MALI_UPLOAD_OPT=1", "DM_VK_MALI_ARCH_OPT=1", "DM_VK_MALI_REPLAY_OPT=1",
         "DM_VK_MALI_WORKER_OPT=1"
     };
+    static final String WORKER_SWITCH = "DM_VK_MALI_WORKER_OPT=1";
 
     static boolean enabled(String app, String model) {
         return "dev.nxnative.android.matepad".equals(app) && model != null
@@ -35,7 +36,9 @@ final class MatePadTuning {
     }
 
     static void addSwitches(java.util.List<String> env, boolean opt, boolean hasProfile, boolean lowRam) {
-        if (!opt || hasProfile || lowRam) return;
+        if (!opt || lowRam) return;
+        if (env.stream().noneMatch(line -> line.startsWith("DM_VK_MALI_WORKER_OPT="))) env.add(WORKER_SWITCH);
+        if (hasProfile) return;
         for (String value : SWITCHES) {
             String prefix = value.substring(0, value.indexOf('=') + 1);
             if (env.stream().noneMatch(line -> line.startsWith(prefix))) env.add(value);

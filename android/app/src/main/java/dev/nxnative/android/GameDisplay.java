@@ -163,7 +163,7 @@ final class GameDisplay {
         if (vr > 0) { out.add("DM_VK_VRS=1"); out.add("DM_VK_VRS_RATE=" + (vr == 1 ? 21 : 2)); out.add("DM_VK_VRS_PASSES=" + s1Cover(sp, id)); }
         if ("mali".equals(BuildConfig.NX_FLAVOR) && id != null && id.startsWith("01")) {
             List<String> special = maliDefaults(id);
-            if (matePadGame(id) && ScreenMode.fixed(id) == null) MatePadTuning.addSwitches(out, matePadOpt(sp, id), !special.isEmpty(), s1LowRamOn(sp, id));
+            if (matePadGame(id)) MatePadTuning.addSwitches(out, matePadOpt(sp, id), !special.isEmpty(), s1LowRamOn(sp, id));
             out.addAll(special);
         }
         return out;

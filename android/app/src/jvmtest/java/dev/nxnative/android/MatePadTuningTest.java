@@ -22,7 +22,8 @@ public final class MatePadTuningTest {
         MatePadTuning.addSwitches(lines, false, false, false);
         MatePadTuning.addSwitches(lines, true, true, false);
         MatePadTuning.addSwitches(lines, true, false, true);
-        check(lines.isEmpty());
+        check(lines.size() == 1 && lines.contains(MatePadTuning.WORKER_SWITCH));
+        lines.clear();
         lines.add("DM_VK_MALI_UPLOAD_OPT=0");
         MatePadTuning.addSwitches(lines, true, false, false);
         MatePadTuning.addSwitches(lines, true, false, false);
