@@ -1,0 +1,9 @@
+<resources>
+    <string name="mp_profile">MatePad 12 X</string>
+    <string name="mp_fast">Performance · 0.5× FXAA</string>
+    <string name="mp_balanced">Balanced · 0.75× FXAA</string>
+    <string name="mp_detail">Quality · 1× SGSR1</string>
+    <string name="mp_compat">Compatibility · 1× FXAA</string>
+    <string name="mp_follow">Use Switch 1 defaults</string>
+    <string name="mp_note">Handheld presets apply on restart. Performance and Balanced also optimize buffer uploads where supported. FPS is set separately.</string>
+</resources>

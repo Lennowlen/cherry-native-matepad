@@ -1,0 +1,9 @@
+<resources>
+    <string name="mp_profile">MatePad 12 X</string>
+    <string name="mp_fast">Desempenho · 0,5× FXAA</string>
+    <string name="mp_balanced">Equilibrado · 0,75× FXAA</string>
+    <string name="mp_detail">Qualidade · 1× SGSR1</string>
+    <string name="mp_compat">Compatibilidade · 1× FXAA</string>
+    <string name="mp_follow">Usar padrões do Switch 1</string>
+    <string name="mp_note">Os perfis portáteis se aplicam ao reiniciar o jogo. Desempenho e Equilibrado também otimizam as transferências de dados quando possível. Ajuste os FPS separadamente.</string>
+</resources>

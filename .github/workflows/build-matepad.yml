@@ -27,6 +27,8 @@ jobs:
         run: |
           javac -encoding UTF-8 -d "$RUNNER_TEMP/strings-test" android/app/src/jvmtest/java/dev/nxnative/android/StringsPtJvmTest.java
           java -cp "$RUNNER_TEMP/strings-test" dev.nxnative.android.StringsPtJvmTest android/app/src/main/res
+          javac -encoding UTF-8 -d "$RUNNER_TEMP/matepad-test" android/app/src/main/java/dev/nxnative/android/MatePadTuning.java android/app/src/jvmtest/java/dev/nxnative/android/MatePadTuningTest.java
+          java -cp "$RUNNER_TEMP/matepad-test" dev.nxnative.android.MatePadTuningTest
           python3 scripts/check_ui_strings.py
           python3 -m unittest discover -s dm/tools/tests -p test_android_readiness.py
       - name: Install Android SDK
@@ -66,12 +68,12 @@ jobs:
         working-directory: android/app
         shell: bash
         env:
-          FULL_CATALOG: ${{ inputs.full_catalog || false }}
+          FULL_CATALOG: ${{ github.event_name == 'push' || inputs.full_catalog }}
         run: |
           set -o pipefail
           args=(-PnxFlavor=matepad -PnxMinSdk=31 -PnxLsfg=false -PnxZerofg=false
                 -PnxApp=matepad "-PnxLabel=Cherry Native MatePad" "-PnxPackStage=$GITHUB_WORKSPACE/pack-work/stage")
-          # Only nxGames (Switch 2) is reduced for push builds. Switch 1 has its own catalog.
+          # Manual smoke builds may reduce the Switch 2 list. Keep the full catalog on pushes.
           if [[ "$FULL_CATALOG" != true ]]; then args+=(-PnxGames=040074A01BF12000); fi
           for attempt in 1 2 3; do
             if ./gradlew assembleRelease --no-daemon --max-workers=2 -x peanutsJvmTest -x zeldaEnvCheck "${args[@]}" 2>&1 | tee "$RUNNER_TEMP/gradle.log"; then exit 0; fi
@@ -85,6 +87,8 @@ jobs:
           from zipfile import ZipFile
           apk, = Path('android/app/build/outputs/apk').rglob('*.apk')
           with ZipFile(apk) as z:
+              if not any(b'LMatePadTuning;' in z.read(n) or b'/MatePadTuning;' in z.read(n) for n in z.namelist() if n.startswith('classes') and n.endswith('.dex')):
+                  raise SystemExit('MatePad presets missing from APK')
               lib = z.read('lib/arm64-v8a/libnxhost_s1.so')
               if b'Mali shadow/staging buffer mode enabled' not in lib or b'older than 1.3, the replay takes' not in lib or b'the replay needs 1.3' in lib:
                   raise SystemExit('Wrong Switch 1 Vulkan renderer in ' + apk.name)

@@ -671,7 +671,15 @@ final class Prefs {
         for (int k : caps()) if (k > 0 && k <= v && k > best) best = k;
         return best;
     }
-    static int fpsCap(Context c) { return capOf(of(c).getInt("fps_cap", 60)); }
+    static int fpsCap(Context c) { return capOf(of(c).getInt("fps_cap", GameDisplay.matePad() ? 30 : 60)); }
+    static int targetDefault(Context c, String titleId) {
+        Profile p = Profile.of(titleId);
+        Integer main = of(c).contains("fps_cap") ? fpsCap(c) : null;
+        int original = FrameRateCaps.targetDefault(p, main);
+        boolean fixed = main != null || p != null && (p.fpsTarget > 0 || p.fpsLimit > 0 || p.steps || p.decoupled
+                || p.ownedByDefault || p.presentOnly || p.hasFpsVariant() || p.usesFpsModeTarget() || !p.fpsModes.isEmpty());
+        return MatePadTuning.fallbackCap(GameDisplay.matePadGame(titleId), fixed, original);
+    }
     static void fpsCap(Context c, int v) { of(c).edit().putInt("fps_cap", v).commit(); }
     /** The game's cap: its own (set in its Game settings or its in-game panel), else the recommended one, else the default */
     // PEANUTS: without the player's own cap or a recommended one, a profile's fps_target beats the main screen's default 60 (-1: passed as nothing, the host starts at the
@@ -680,7 +688,7 @@ final class Prefs {
     static int fpsCap(Context c, String titleId) {
         migrateFpsCap(c, titleId);
         Integer r = limited(titleId) ? null : recCap(c, titleId);
-        int dflt = FrameRateCaps.targetDefault(Profile.of(titleId), of(c).contains("fps_cap") ? fpsCap(c) : null);
+        int dflt = targetDefault(c, titleId);
         int v = of(c).getInt(gameKey("fps_cap", titleId), r != null ? r : dflt);
         return limited(titleId) ? capOf(v) : FrameRateCaps.targetCap(v, offeredCaps(c, titleId));
     }

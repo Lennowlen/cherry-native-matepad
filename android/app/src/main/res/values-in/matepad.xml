@@ -1,0 +1,9 @@
+<resources>
+    <string name="mp_profile">MatePad 12 X</string>
+    <string name="mp_fast">Performa · 0,5× FXAA</string>
+    <string name="mp_balanced">Seimbang · 0,75× FXAA</string>
+    <string name="mp_detail">Kualitas · 1× SGSR1</string>
+    <string name="mp_compat">Kompatibilitas · 1× FXAA</string>
+    <string name="mp_follow">Ikuti pengaturan Switch 1</string>
+    <string name="mp_note">Profil Handheld berlaku saat game dibuka ulang. Performa dan Seimbang juga mengoptimalkan transfer data jika didukung. Atur FPS secara terpisah.</string>
+</resources>

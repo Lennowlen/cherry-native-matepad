@@ -1216,9 +1216,9 @@ final class GameSettings {
         String[] labels = new String[n + 2];
         Integer rc = Prefs.recCap(a, g.titleId);
         Profile tp = Profile.of(g.titleId);
-        int dflt = FrameRateCaps.targetDefault(tp, Prefs.of(a).contains("fps_cap") ? Prefs.fpsCap(a) : null);
+        int dflt = Prefs.targetDefault(a, g.titleId);
         // PEANUTS: the profile's own target when the main screen's cap was never set (fps cap audit B3: EA SPORTS FC 27 starts at its 30)
-        labels[0] = rc != null || dflt >= 0 || tp == null ? firstLabel(rc != null ? MainActivity.capLabel(rc) : null, MainActivity.capLabel(Prefs.fpsCap(a))) : "Default (this game's: " + tp.fpsTarget + " fps)";
+        labels[0] = rc != null || dflt >= 0 || tp == null ? firstLabel(rc != null ? MainActivity.capLabel(rc) : null, MainActivity.capLabel(dflt >= 0 ? dflt : Prefs.fpsCap(a))) : "Default (this game's: " + tp.fpsTarget + " fps)";
         labels[1] = MainActivity.capLabel(-1);
         int checked = 0;
         boolean own = Prefs.ownFpsCap(a, g.titleId);

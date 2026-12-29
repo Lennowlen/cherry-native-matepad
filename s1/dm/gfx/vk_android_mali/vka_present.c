@@ -602,7 +602,7 @@ static int crt_copy(VkCommandBuffer cb, unsigned k, uint32_t idx, vka_img *im, i
 // ---------- SGSR 1: the picture scaled up into the letterbox with Qualcomm's Snapdragon Game Super Resolution 1 (vka_present_sgsr.h, sgsr/sgsr_present.frag) ---------- PEANUTS
 // DM_VK_PRESENT_SGSR=1 (live; the launcher's Upscaler "SGSR 1") replaces the blit, the rotated copy or FSR when the picture is scaled up: one full-screen pass (a bilinear
 // sample, and on edges four gathers), its own sharpening, no intermediate image. Below the CRT look, above FSR. Qualcomm's shader is BSD-3-Clause (the notice in the source)
-static struct { int state; VkFormat fmt; VkPipeline pipe; VkPipelineLayout lay; VkDescriptorSetLayout dsl; VkDescriptorPool pool; VkDescriptorSet set[NFRAME]; VkSampler samp; } g_sgp;
+static struct { int state, fxaa; VkFormat fmt; VkPipeline pipe; VkPipelineLayout lay; VkDescriptorSetLayout dsl; VkDescriptorPool pool; VkDescriptorSet set[NFRAME]; VkSampler samp; } g_sgp;
 static int fxaa_wanted(void) { return VKA_ENV("DM_VK_PRESENT_FXAA", 0) != 0; }   // Cherry 324: wins over SGSR 1 (same pass, its own shader)
 static int sgsr_wanted(void) { return sr_mode_env() == 2 || fxaa_wanted(); }
 // The layout, sets and sampler once, the pipeline per swapchain format: 1 = ready. A failure is logged once and leaves the present's own scaling
@@ -630,8 +630,9 @@ static int sgsr_ready(VkFormat fmt) {
     }
     if (g_sgp.pipe) { vka_queue_idle(); rk.vkDestroyPipeline(V.dev, g_sgp.pipe, NULL); g_sgp.pipe = VK_NULL_HANDLE; }   // a new swapchain format: no pass in flight
     if (!(g_sgp.pipe = fxaa_wanted() ? fsr_pipe_lay(vka_fxaa_present_frag, sizeof vka_fxaa_present_frag, fmt, g_sgp.lay, "FXAA") : fsr_pipe_lay(vka_sgsr_present_frag, sizeof vka_sgsr_present_frag, fmt, g_sgp.lay, "SGSR 1"))) { g_sgp.state = -1; g_sgsr_failed = 1; VRED("SGSR 1: no pipeline: FSR 1 instead"); return 0; }
-    g_sgp.state = 1; g_sgp.fmt = fmt;
-    VLOG("SGSR 1 upscale on (Snapdragon Game Super Resolution 1, BSD-3-Clause)");
+    g_sgp.state = 1; g_sgp.fmt = fmt; g_sgp.fxaa = fxaa_wanted();
+    if (g_sgp.fxaa) VLOG("FXAA present filter on");
+    else VLOG("SGSR 1 upscale on (Snapdragon Game Super Resolution 1, BSD-3-Clause)");
     return 1;
 }
 // The texture's crop [cx, cx + cw) x [cy, cy + ch) scaled with SGSR 1 into [dx, dx + dw) x [dy, dy + dh) of swapchain image idx (turned by g_pre as crt_copy), the rest black.
@@ -1278,7 +1279,7 @@ static int present_one(const pq_item *it) {
         g_sr_diag.algo = sr_used; g_sr_diag.in_w = cw; g_sr_diag.in_h = ch; g_sr_diag.out_w = dw; g_sr_diag.out_h = dh;
         g_sr_diag.passes = sr_passes; g_sr_diag.vram_bytes = sr_vram; g_sr_diag.sharp = sr_sharp; g_sr_diag.last_log_ns = sr_now;
         VLOG("[mali-diag] sr: algo=%s in=%dx%d sr=%dx%d out=%dx%d sr_gpu=%.2fms sr_cpu=%.2fms sharp=%.2f vram=%lluKB passes=%d copies=0 bypass=%d",
-             sr_used == 1 ? "FSR1" : sr_used == 2 ? "SGSR1" : "OFF", cw, ch, sr_w, sr_h, dw, dh,
+             sr_used == 1 ? "FSR1" : sr_used == 2 ? (g_sgp.fxaa ? "FXAA" : "SGSR1") : "OFF", cw, ch, sr_w, sr_h, dw, dh,
              g_sr_diag.gpu_ms_ema, g_sr_diag.cpu_ms_ema, sr_sharp, (unsigned long long)(sr_vram / 1024ull), sr_passes, sr_bypass);
     }
     if (blit < 0) {}

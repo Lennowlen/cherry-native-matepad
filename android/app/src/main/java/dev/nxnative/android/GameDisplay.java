@@ -106,16 +106,27 @@ final class GameDisplay {
     static String s1VrsWarn() { return Tx.s(R.string.defb_s1_vrs_warn); }   // DEF-B B7
     // A Switch 1 game's choice, else Settings › Switch 1's default (keys "s1_<key>"), else the app's; Switch 2's defaults are the plain keys (str)
     static final String S1 = "s1_";
+    static boolean matePad() { return MatePadTuning.enabled(BuildConfig.APPLICATION_ID, android.os.Build.MODEL); }
+    static boolean matePadGame(String id) { return matePad() && MatePadTuning.switchOne(id); }
+    static boolean matePadOpt(SharedPreferences sp, String id) {
+        boolean global = sp.getBoolean(S1 + MatePadTuning.OPT, true);
+        return id == null ? global : sp.getBoolean(gk(MatePadTuning.OPT, id), global);
+    }
     static String s1Str(SharedPreferences sp, String key, String id, String dflt) { return sp.getString(gk(key, id), sp.getString(S1 + key, dflt)); }
-    static String s1Mode(SharedPreferences sp, String id) { if (EldenSettings.on(id)) return DOCK; /* 352: docked only (EldenSettings) */ String m = s1Str(sp, K_MODE, id, DOCK); return HANDHELD.equals(m) ? HANDHELD : DOCK; }   // 317: Docked by default, as Peanuts and the console in its dock
+    static String s1Mode(SharedPreferences sp, String id) {
+        if (EldenSettings.on(id)) return DOCK;
+        if (matePadGame(id) && ScreenMode.handheldOnly(id)) return HANDHELD;
+        String m = s1Str(sp, K_MODE, id, matePadGame(id) ? MatePadTuning.MODE : DOCK);
+        return HANDHELD.equals(m) ? HANDHELD : DOCK;
+    }
     static int s1Vrs(SharedPreferences sp, String id) {   // 0 or 2 (275 item 7); 316: always 0, the per-pass VRS broke the picture of every game (no VRS row for these games)
         if (id != null) return 0;
         if ("wide".equals(s1Str(sp, K_COVER, id, "light"))) return 0;
         return sp.getInt(gk(K_VRS, id), sp.getInt(S1 + K_VRS, 0)) > 0 ? 2 : 0;
     }
     static String s1Cover(SharedPreferences sp, String id) { return "light"; }
-    static String s1Upscaler(SharedPreferences sp, String id) { String u = s1Str(sp, K_UPSCALER, id, "sgsr1"); for (String x : S1_UPSCALERS) if (x.equals(u)) return u; return "sgsr1"; }
-    static String s1Factor(SharedPreferences sp, String id) { String f = s1Str(sp, K_FACTOR, id, "1"); for (String x : S1_FACTORS) if (x.equals(f)) return f; return "1"; }
+    static String s1Upscaler(SharedPreferences sp, String id) { String u = s1Str(sp, K_UPSCALER, id, matePadGame(id) ? MatePadTuning.FILTER : "sgsr1"); for (String x : S1_UPSCALERS) if (x.equals(u)) return u; return "sgsr1"; }
+    static String s1Factor(SharedPreferences sp, String id) { String f = s1Str(sp, K_FACTOR, id, matePadGame(id) ? MatePadTuning.SCALE : "1"); for (String x : S1_FACTORS) if (x.equals(f)) return f; return "1"; }
     static String s1Label(SharedPreferences sp, String id, String mode, String f) { return f + "x"; }   // 317: the factor alone
     /** 318: Low RAM mode of a Switch 1 game: 0 Auto (MemTotal 6.5 GiB or less), 1 On, 2 Off */
     static int s1LowRam(SharedPreferences sp, String id) { return sp.getInt(gk("s1_low_ram", id), 0); }
@@ -150,7 +161,11 @@ final class GameDisplay {
         }
         int vr = s1Vrs(sp, id);
         if (vr > 0) { out.add("DM_VK_VRS=1"); out.add("DM_VK_VRS_RATE=" + (vr == 1 ? 21 : 2)); out.add("DM_VK_VRS_PASSES=" + s1Cover(sp, id)); }
-        if ("mali".equals(BuildConfig.NX_FLAVOR) && id != null && id.startsWith("01")) out.addAll(maliDefaults(id));
+        if ("mali".equals(BuildConfig.NX_FLAVOR) && id != null && id.startsWith("01")) {
+            List<String> special = maliDefaults(id);
+            if (matePadGame(id) && ScreenMode.fixed(id) == null) MatePadTuning.addSwitches(out, matePadOpt(sp, id), !special.isEmpty(), s1LowRamOn(sp, id));
+            out.addAll(special);
+        }
         return out;
     }
     /** Mali flavor: the Switch 1 engine's (dm/gfx/vk_android_mali) settings measured on a Mali-G720 (driver r49p1), per game. They come before the player's Extra
@@ -463,30 +478,79 @@ final class GameDisplay {
     /** EVOLVED: 274 §4 — Settings › "Switch 2" and "Switch 1": each family's defaults (Mode, Resolution, Upscaler, VRS); a game's own choice overrides them.
      *  Switch 2 stores the plain keys (str's fallback), Switch 1 "s1_<key>" (s1Str's). Replaces the old global Resolution and Upscaler rows. */
     static void globalRows(Context a, boolean s1, android.widget.LinearLayout into) {
+        final boolean tablet = s1 && matePad();
+        final String baseFactor = tablet ? MatePadTuning.SCALE : "1";
+        final String baseFilter = tablet ? MatePadTuning.FILTER : "sgsr1";
+        Ui.Setting[] tabletRow = new Ui.Setting[1];
         SharedPreferences sp = Prefs.of(a); String p = s1 ? S1 : "";
         String[] modes = s1 ? S1_MODES : new String[]{HANDHELD, DOCK}, modeNames = s1 ? s1ModeNames() : s1ModeNames();
         String[] facs = s1 ? S1_FACTORS : FACTORS, ups = s1 ? S1_UPSCALERS : UPSCALERS, upn = s1 ? S1_UPSCALER_NAMES : UPSCALER_NAMES;
         Ui.Setting[] r = new Ui.Setting[4];
         Runnable show = () -> {
             r[0].value(modeNames[Math.max(0, java.util.Arrays.asList(modes).indexOf(sp.getString(p + K_MODE, HANDHELD)))]);
-            r[1].value(sp.getString(p + K_FACTOR, "1") + "x");
-            r[2].value(upn[Math.max(0, java.util.Arrays.asList(ups).indexOf(sp.getString(p + K_UPSCALER, "sgsr1")))]);
+            r[1].value(sp.getString(p + K_FACTOR, baseFactor) + "x");
+            r[2].value(upn[Math.max(0, java.util.Arrays.asList(ups).indexOf(sp.getString(p + K_UPSCALER, baseFilter)))]);
             r[3].value(VRS_NAMES[vrsIdx(sp.getInt(p + K_VRS, 0))]);
+            if (tablet) tabletRow[0].value(matePadLabel(sp, null));
         };
         final String tMode = Tx.s(s1 ? R.string.defb_s1_mode : R.string.defb_s2_mode), tRes = Tx.s(s1 ? R.string.defb_s1_resolution : R.string.defb_s2_resolution);   // DEF-B B2: each panel's own row (SettingsSections)
         final String tUps = Tx.s(s1 ? R.string.defb_s1_upscaler : R.string.defb_s2_upscaler), tVrs = Tx.s(s1 ? R.string.defb_s1_vrs : R.string.defb_s2_vrs);
-        r[0] = new Ui.Setting(a, "🎮", tMode, v -> choose(a, tMode, modeNames, 0, w -> { sp.edit().putString(p + K_MODE, modes[w]).apply(); show.run(); }));
+        r[0] = new Ui.Setting(a, "🎮", tMode, v -> choose(a, tMode, modeNames, Math.max(0, java.util.Arrays.asList(modes).indexOf(sp.getString(p + K_MODE, HANDHELD))), w -> { sp.edit().putString(p + K_MODE, modes[w]).apply(); show.run(); }));
         r[1] = new Ui.Setting(a, "🖼️", tRes, v -> { String[] l = new String[facs.length]; for (int i = 0; i < l.length; i++) l[i] = facs[i] + "x";
-            choose(a, tRes, l, java.util.Arrays.asList(facs).indexOf(sp.getString(p + K_FACTOR, "1")), w -> { sp.edit().putString(p + K_FACTOR, facs[w]).apply(); show.run(); }); });
-        r[2] = new Ui.Setting(a, "🔍", tUps, v -> choose(a, tUps, upn, java.util.Arrays.asList(ups).indexOf(sp.getString(p + K_UPSCALER, "sgsr1")),
+            choose(a, tRes, l, java.util.Arrays.asList(facs).indexOf(sp.getString(p + K_FACTOR, baseFactor)), w -> { sp.edit().putString(p + K_FACTOR, facs[w]).apply(); show.run(); }); });
+        r[2] = new Ui.Setting(a, "🔍", tUps, v -> choose(a, tUps, upn, java.util.Arrays.asList(ups).indexOf(sp.getString(p + K_UPSCALER, baseFilter)),
                 w -> { sp.edit().putString(p + K_UPSCALER, ups[w]).apply(); show.run(); }));
         r[3] = new Ui.Setting(a, "🧩", tVrs, v -> choose(a, tVrs, VRS_NAMES, vrsIdx(sp.getInt(p + K_VRS, 0)), w -> { sp.edit().putInt(p + K_VRS, vrsStore(w)).apply(); show.run(); }));
         if (s1) r[3].note(Tx.s(R.string.ui_off_by_default) + s1VrsWarn() + ".");
+        if (tablet) {
+            tabletRow[0] = matePadRow(a, sp, null, show);
+            into.addView(tabletRow[0].view);
+        }
         for (Ui.Setting s : r) { if (s1 && s == r[3]) continue; s.chevron(a); into.addView(s.view); }   // 316: no VRS for Switch 1 (s1Vrs)
         show.run();
     }
 
-    /** EVOLVED: 274 §4 — Game settings › Picture of a Switch 1 game: the same four selectors on its implementation (s1Env); no one-tap profiles */
+    private static String[] matePadNames() {
+        return new String[]{Tx.s(R.string.mp_fast), Tx.s(R.string.mp_balanced), Tx.s(R.string.mp_detail), Tx.s(R.string.mp_compat)};
+    }
+    private static int matePadIndex(SharedPreferences sp, String id) {
+        if (id == null) return MatePadTuning.selected(sp.getString(S1 + K_MODE, HANDHELD),
+                sp.getString(S1 + K_FACTOR, MatePadTuning.SCALE), sp.getString(S1 + K_UPSCALER, MatePadTuning.FILTER), matePadOpt(sp, null));
+        return MatePadTuning.selected(s1Mode(sp, id), s1Factor(sp, id), s1Upscaler(sp, id), matePadOpt(sp, id));
+    }
+    private static String matePadLabel(SharedPreferences sp, String id) {
+        int ix = matePadIndex(sp, id);
+        return ix < 0 ? Tx.s(R.string.game_custom) : matePadNames()[ix];
+    }
+    private static Ui.Setting matePadRow(Context a, SharedPreferences sp, String id, Runnable done) {
+        String[] keys = {K_MODE, K_FACTOR, K_UPSCALER, MatePadTuning.OPT};
+        String title = Tx.s(R.string.mp_profile);
+        return new Ui.Setting(a, "🎛", title, v -> {
+            String[] labels = matePadNames();
+            if (id != null) {
+                labels = java.util.Arrays.copyOf(labels, labels.length + 1);
+                labels[labels.length - 1] = Tx.s(R.string.mp_follow);
+            }
+            int cur = matePadIndex(sp, id);
+            if (id != null && java.util.Arrays.stream(keys).noneMatch(k -> sp.contains(gk(k, id)))) cur = labels.length - 1;
+            choose(a, title, labels, cur, w -> {
+                SharedPreferences.Editor e = sp.edit();
+                if (id != null && w == MatePadTuning.SCALES.length) {
+                    for (String k : keys) e.remove(gk(k, id));
+                    e.remove(gk(K_UPSCALER_MANUAL, id));
+                } else {
+                    String[] values = {HANDHELD, MatePadTuning.SCALES[w], MatePadTuning.FILTERS[w]};
+                    for (int i = 0; i < values.length; i++) e.putString(id == null ? S1 + keys[i] : gk(keys[i], id), values[i]);
+                    e.putBoolean(id == null ? S1 + MatePadTuning.OPT : gk(MatePadTuning.OPT, id), MatePadTuning.tuned(w));
+                    if (id != null) e.putBoolean(gk(K_UPSCALER_MANUAL, id), true);
+                }
+                e.commit();
+                done.run();
+            });
+        }).value(matePadLabel(sp, id)).note(Tx.s(R.string.mp_note)).chevron(a);
+    }
+
+    /** Picture settings for the Switch 1 engine. */
     static void s1Rows(MainActivity a, Game g, java.util.function.Consumer<Ui.Setting> picture, Runnable done) { s1Rows((Context) a, g.titleId, picture, done); }
     /** 315: also the in-game menu's Screen tab of a Switch 1 game, or of a Switch 2 game without Mode rows (SidePanel) */
     static void s1Rows(Context a, String id, java.util.function.Consumer<Ui.Setting> picture, Runnable done) { s1Rows(a, id, picture, done, true); }
@@ -499,7 +563,9 @@ final class GameDisplay {
     static void s1Rows(Context a, String id, java.util.function.Consumer<Ui.Setting> picture, Runnable done, boolean withMode) {
         SharedPreferences sp = Prefs.of(a);
         int mi = DOCK.equals(s1Mode(sp, id)) ? 1 : 0; String mo = S1_MODES[mi];
-        if (withMode && !EldenSettings.on(id)) picture.accept(new Ui.Setting(a, "🎮", titleMode(), v -> choose(a, titleMode(), s1ModeNames(), mi, w -> { s1SetMode(a, id, w == 1); done.run(); }))
+        if (matePadGame(id) && !(a instanceof GameActivity) && !EldenSettings.on(id) && ScreenMode.fixed(id) == null)
+            picture.accept(matePadRow(a, sp, id, done));
+        if (withMode && !EldenSettings.on(id) && !(matePadGame(id) && ScreenMode.handheldOnly(id))) picture.accept(new Ui.Setting(a, "🎮", titleMode(), v -> choose(a, titleMode(), s1ModeNames(), mi, w -> { s1SetMode(a, id, w == 1); done.run(); }))
                 .value(s1ModeNames()[mi]).chevron(a));   // 319: no note (it changes live; the old text said otherwise)
         if (!(a instanceof GameActivity) && s2Factor(id)) picture.accept(new Ui.Setting(a, "🖼️", titleRes(), v -> {   // 324: the scale only in the game settings; 327: on Switch 2 only where it really scales
             String[] l = new String[S1_FACTORS.length]; for (int i = 0; i < l.length; i++) l[i] = s1Label(sp, id, mo, S1_FACTORS[i]);
