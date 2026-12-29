@@ -81,8 +81,8 @@ final class ScreenMode {
     static Ui.Setting row(MainActivity a, Game g, Runnable done) {
         String id = g.titleId, fx = fixed(id);
         if (fx != null && fx.isEmpty()) return null;
-        if (fx != null) return new Ui.Setting(a, "ðŸ“º", Tx.s(R.string.ui_console_mode), null).value(fx);
-        Ui.Setting s = new Ui.Setting(a, "ðŸ“º", Tx.s(R.string.ui_console_mode), v -> {
+        if (fx != null) return new Ui.Setting(a, "📺", Tx.s(R.string.ui_console_mode), null).value(fx);
+        Ui.Setting s = new Ui.Setting(a, "📺", Tx.s(R.string.ui_console_mode), v -> {
             String[] labels = {"Default (" + (global(a) < 0 ? "this game: " + SHORT[own(id)] : "Settings: " + SHORT[global(a)]) + ")", NAMES[0], NAMES[1]};
             new PadFocus.Builder(a).setTitle(Tx.s(R.string.ui_console_mode_2) + g.name).setSingleChoiceItems(labels, own(a, id) ? mode(a, id) + 1 : 0, (x, w) -> {
                 set(a, id, w == 0 ? null : w - 1);
@@ -94,10 +94,10 @@ final class ScreenMode {
         return s.note((n != null ? n + " " : "The picture size the game draws at, as on a Switch. Handheld also turns on the game's touch screen. ") + "From the next start; while the game runs, its in-game panel changes it at once.");
     }
 
-    /** Settings â€º Performance and picture */
+    /** Settings › Performance and picture */
     static Ui.Setting defaultRow(MainActivity a) {
         Ui.Setting[] s = new Ui.Setting[1];
-        s[0] = new Ui.Setting(a, "ðŸ“º", Tx.s(R.string.ui_console_mode), v -> new PadFocus.Builder(a).setTitle(Tx.s(R.string.ui_console_mode))
+        s[0] = new Ui.Setting(a, "📺", Tx.s(R.string.ui_console_mode), v -> new PadFocus.Builder(a).setTitle(Tx.s(R.string.ui_console_mode))
                 .setSingleChoiceItems(new String[] {"Each game's own", NAMES[0], NAMES[1]}, global(a) + 1, (d, w) -> {
                     global(a, w - 1);
                     s[0].value(globalLabel(a));
