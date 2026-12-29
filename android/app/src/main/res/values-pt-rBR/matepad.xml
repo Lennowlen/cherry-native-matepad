@@ -5,5 +5,5 @@
     <string name="mp_detail">Qualidade · 1× SGSR1</string>
     <string name="mp_compat">Compatibilidade · 1× FXAA</string>
     <string name="mp_follow">Usar padrões do Switch 1</string>
-    <string name="mp_note">Os perfis portáteis se aplicam ao reiniciar o jogo. Desempenho e Equilibrado também otimizam as transferências de dados quando possível. Ajuste os FPS separadamente.</string>
+    <string name="mp_note">Os perfis portáteis se aplicam ao reiniciar o jogo. Todos os perfis mantêm a resolução e o filtro escolhidos e usam otimizações seguras de replay Mali quando disponíveis. Ajuste os FPS separadamente.</string>
 </resources>

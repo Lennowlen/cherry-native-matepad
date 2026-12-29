@@ -12,6 +12,7 @@ public final class MatePadTuningTest {
         check(!MatePadTuning.switchOne("0400000000000000") && !MatePadTuning.switchOne(null));
         for (int i = 0; i < 4; i++) check(i == MatePadTuning.selected("handheld", MatePadTuning.SCALES[i],
                 MatePadTuning.FILTERS[i], MatePadTuning.tuned(i)));
+        for (int i = 0; i < 4; i++) check(MatePadTuning.tuned(i));
         check(MatePadTuning.selected("dock", "0.5", "fxaa", true) == -1);
         check(MatePadTuning.fallbackCap(true, false, 60) == 30);
         check(MatePadTuning.fallbackCap(true, true, 60) == 60);
@@ -25,7 +26,7 @@ public final class MatePadTuningTest {
         lines.add("DM_VK_MALI_UPLOAD_OPT=0");
         MatePadTuning.addSwitches(lines, true, false, false);
         MatePadTuning.addSwitches(lines, true, false, false);
-        check(lines.size() == 3 && !lines.contains("DM_VK_MALI_UPLOAD_OPT=1"));
+        check(lines.size() == 4 && !lines.contains("DM_VK_MALI_UPLOAD_OPT=1"));
         check(lines.stream().noneMatch(x -> x.startsWith("DM_SAVE") || x.contains("FPS")));
         System.out.println("MatePad profile checks passed");
     }

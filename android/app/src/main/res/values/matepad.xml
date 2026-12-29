@@ -5,5 +5,5 @@
     <string name="mp_detail">Quality · 1× SGSR1</string>
     <string name="mp_compat">Compatibility · 1× FXAA</string>
     <string name="mp_follow">Use Switch 1 defaults</string>
-    <string name="mp_note">Handheld presets apply on restart. Performance and Balanced also optimize buffer uploads where supported. FPS is set separately.</string>
+    <string name="mp_note">Handheld presets apply on restart. Every preset keeps its selected resolution and filter while using safe Mali replay optimizations where supported. FPS is set separately.</string>
 </resources>

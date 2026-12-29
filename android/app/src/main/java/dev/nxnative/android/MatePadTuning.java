@@ -7,7 +7,8 @@ final class MatePadTuning {
     static final String[] SCALES = {"0.5", SCALE, "1", "1"};
     static final String[] FILTERS = {FILTER, FILTER, "sgsr1", FILTER};
     static final String[] SWITCHES = {
-        "DM_VK_MALI_UPLOAD_OPT=1", "DM_VK_MALI_ARCH_OPT=1", "DM_VK_MALI_REPLAY_OPT=1"
+        "DM_VK_MALI_UPLOAD_OPT=1", "DM_VK_MALI_ARCH_OPT=1", "DM_VK_MALI_REPLAY_OPT=1",
+        "DM_VK_MALI_WORKER_OPT=1"
     };
 
     static boolean enabled(String app, String model) {
@@ -19,7 +20,8 @@ final class MatePadTuning {
         return id != null && id.length() == 16 && id.startsWith("01");
     }
 
-    static boolean tuned(int preset) { return preset == 0 || preset == 1; }
+    /** These switches reduce replay and synchronization overhead. They do not change resolution, filter, or draw features. */
+    static boolean tuned(int preset) { return preset >= 0 && preset < SCALES.length; }
 
     static int selected(String mode, String scale, String filter, boolean opt) {
         if (MODE.equals(mode)) for (int i = 0; i < SCALES.length; i++) {
